@@ -6,6 +6,7 @@ import { useCurrency } from '@/contexts/CurrencyContext'
 import { useTheme } from '@/contexts/ThemeContext'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
+import { checkoutPaymentMethods, paidOrderLabel, paymentMethodLabel } from '@/lib/orderPaymentMethods'
 import Sidebar from '@/components/Sidebar'
 import CustomerSearchInput from '@/components/CustomerSearchInput'
 import { Button } from '@/components/ui/button'
@@ -1299,10 +1300,10 @@ export default function CobroPage() {
                   <CardHeader className={itemsNuevos.length > 0 ? 'bg-green-50' : 'bg-orange-50'}>
                     <div className="flex items-start justify-between">
                       <div>
-                        <CardTitle className="text-lg flex items-center">
+                        <CardTitle className="text-lg flex flex-wrap items-center gap-y-1">
                           {getOrderClientName(order)}
                           {isOrderMarkedPaid(order) && (
-                            <Badge className="ml-2 bg-green-600 text-xs">✓ Ya pagado{order.metodo_pago !== 'YA_PAGADO' ? ` · ${order.metodo_pago === 'TARJETA_DEBITO' ? 'Tarjeta' : order.metodo_pago}` : ''}</Badge>
+                            <Badge className="ml-2 bg-green-600 text-xs">✓ {paidOrderLabel(order.metodo_pago)}</Badge>
                           )}
                           {itemsNuevos.length > 0 && (
                             <span className="ml-2 bg-green-500 text-white text-xs px-2 py-0.5 rounded-full animate-pulse">
@@ -1434,7 +1435,12 @@ export default function CobroPage() {
                   <CardHeader className="bg-amber-50">
                     <div className="flex items-start justify-between">
                       <div>
-                        <CardTitle className="text-lg">{getOrderClientName(order)}</CardTitle>
+                        <CardTitle className="text-lg flex flex-wrap items-center gap-y-1">
+                          {getOrderClientName(order)}
+                          {isOrderMarkedPaid(order) && (
+                            <Badge className="ml-2 bg-green-600 text-xs">✓ {paidOrderLabel(order.metodo_pago)}</Badge>
+                          )}
+                        </CardTitle>
                         <p className="text-sm text-gray-600 mt-1">
                           {new Date(order.created_at).toLocaleString('es-ES')}
                         </p>
@@ -1560,7 +1566,7 @@ export default function CobroPage() {
                       </div>
                       <div className="flex justify-between">
                         <span className="text-gray-600">Método:</span>
-                        <Badge variant="outline">{order.metodo_pago}</Badge>
+                        <Badge variant="outline">{paymentMethodLabel(order.metodo_pago)}</Badge>
                       </div>
                       {order.mesa && (
                         <div className="flex justify-between">
@@ -1841,13 +1847,9 @@ export default function CobroPage() {
                       <SelectValue placeholder="Seleccionar método" />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="EFECTIVO">Efectivo</SelectItem>
-                      <SelectItem value="TARJETA_DEBITO">Tarjeta de Débito</SelectItem>
-                      <SelectItem value="TARJETA_CREDITO">Tarjeta de Crédito</SelectItem>
-                      <SelectItem value="TRANSFERENCIA">Transferencia</SelectItem>
-                      <SelectItem value="QR">Código QR</SelectItem>
-                      <SelectItem value="MIXTO">Mixto</SelectItem>
-                      <SelectItem value="YA_PAGADO">Ya pagado</SelectItem>
+                      {checkoutPaymentMethods.map(({ value, label }) => (
+                        <SelectItem key={value} value={value}>{label}</SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
