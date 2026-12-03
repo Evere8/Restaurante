@@ -6,6 +6,7 @@ import { useCurrency } from '@/contexts/CurrencyContext'
 import { useTheme } from '@/contexts/ThemeContext'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
+import { paidOrderLabel, paymentMethodLabel, quickPaymentMethods } from '@/lib/orderPaymentMethods'
 import Sidebar from '@/components/Sidebar'
 import CustomerSearchInput from '@/components/CustomerSearchInput'
 import { Button } from '@/components/ui/button'
@@ -17,7 +18,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
 import { Switch } from '@/components/ui/switch'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Plus, Minus, ShoppingCart, Search, Trash2, Edit, Play, CheckCircle, Volume2, VolumeX, Users, UserPlus, X, CreditCard } from 'lucide-react'
 import OrderTimer from '@/components/OrderTimer'
 import { toast } from 'sonner'
@@ -546,7 +547,7 @@ export default function PedidosPage() {
 
       if (error) throw error
       if (!data) throw new Error('El pedido ya fue cobrado o no está disponible')
-      toast.success(method ? `Pago registrado: ${method === 'TARJETA_DEBITO' ? 'tarjeta' : method}` : 'Marca de pago quitada')
+      toast.success(method ? `Pago registrado: ${paymentMethodLabel(method)}` : 'Marca de pago quitada')
       await loadOrders()
     } catch (error) {
       console.error('Error marcando pago:', error)
@@ -564,16 +565,20 @@ export default function PedidosPage() {
           variant={isOrderMarkedPaid(order) ? 'default' : 'outline'}
           className={isOrderMarkedPaid(order) ? 'bg-green-600 hover:bg-green-700 text-white' : 'border-green-300 text-green-700 hover:bg-green-50'}
           disabled={Boolean(savingPaymentOrderId)}
-          title={isOrderMarkedPaid(order) ? `Pagado con ${order.metodo_pago}. Cambiar método` : 'Marcar como ya pagado'}
-          aria-label={isOrderMarkedPaid(order) ? `Pagado con ${order.metodo_pago}. Cambiar método` : 'Marcar como ya pagado'}
+          title={isOrderMarkedPaid(order) ? `${paidOrderLabel(order.metodo_pago)}. Cambiar método` : 'Marcar como ya pagado'}
+          aria-label={isOrderMarkedPaid(order) ? `${paidOrderLabel(order.metodo_pago)}. Cambiar método` : 'Marcar como ya pagado'}
         >
           <CheckCircle className="h-4 w-4" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        <DropdownMenuItem onSelect={() => handleSetYaPagado(order, 'TARJETA_DEBITO')}>Tarjeta</DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => handleSetYaPagado(order, 'QR')}>QR</DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => handleSetYaPagado(order, 'EFECTIVO')}>Efectivo</DropdownMenuItem>
+        <DropdownMenuRadioGroup value={order.metodo_pago || ''} onValueChange={(method) => handleSetYaPagado(order, method)}>
+          {quickPaymentMethods.map((method) => (
+            <DropdownMenuRadioItem key={method} value={method}>
+              {paymentMethodLabel(method)}
+            </DropdownMenuRadioItem>
+          ))}
+        </DropdownMenuRadioGroup>
         {isOrderMarkedPaid(order) && (
           <DropdownMenuItem onSelect={() => handleSetYaPagado(order, null)} className="text-red-600">Quitar marca de pagado</DropdownMenuItem>
         )}
@@ -1088,7 +1093,7 @@ export default function PedidosPage() {
                         <CardTitle className="text-base flex flex-wrap items-center gap-y-1 break-words">
                           {order.customers?.nombre || order.customer_nombre || 'Cliente sin nombre'}
                           {isOrderMarkedPaid(order) && (
-                            <Badge className="ml-2 bg-green-600 text-xs">✓ Ya pagado{order.metodo_pago !== 'YA_PAGADO' ? ` · ${order.metodo_pago === 'TARJETA_DEBITO' ? 'Tarjeta' : order.metodo_pago}` : ''}</Badge>
+                            <Badge className="ml-2 bg-green-600 text-xs">✓ {paidOrderLabel(order.metodo_pago)}</Badge>
                           )}
                           {order.origen === 'DIGITAL' && (
                             <Badge className="ml-2 bg-purple-500 text-xs">📱 Cliente</Badge>
@@ -1218,7 +1223,7 @@ export default function PedidosPage() {
                         <CardTitle className="text-base flex flex-wrap items-center gap-y-1 break-words">
                           {order.customers?.nombre || order.customer_nombre || 'Cliente sin nombre'}
                           {isOrderMarkedPaid(order) && (
-                            <Badge className="ml-2 bg-green-600 text-xs">✓ Ya pagado{order.metodo_pago !== 'YA_PAGADO' ? ` · ${order.metodo_pago === 'TARJETA_DEBITO' ? 'Tarjeta' : order.metodo_pago}` : ''}</Badge>
+                            <Badge className="ml-2 bg-green-600 text-xs">✓ {paidOrderLabel(order.metodo_pago)}</Badge>
                           )}
                           {order.origen === 'DIGITAL' && (
                             <Badge className="ml-2 bg-purple-500 text-xs">📱 Cliente</Badge>
