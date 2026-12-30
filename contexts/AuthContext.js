@@ -1,4 +1,5 @@
 'use client'
+import {salon} from '@/lib/salon.mjs'
 
 import { createContext, useContext, useState, useEffect } from 'react'
 import { supabase } from '@/lib/supabase'
@@ -36,64 +37,13 @@ export const AuthProvider = ({ children }) => {
 
   const login = async (email, password, userType = 'CAJERO') => {
     try {
-      // Buscar usuario en la tabla users
-      const { data: users, error } = await supabase
-        .from('users')
-        .select('*, restaurants(*)')
-        .eq('email', email)
-        .eq('activo', true)
-
-      if (error) throw error
-      if (!users || users.length === 0) {
-        throw new Error('Usuario no encontrado')
-      }
-
-      const userData = users[0]
-
-      // Verificar contraseña (en producción deberías usar bcrypt)
-      if (userData.password !== password) {
-        throw new Error('Contraseña incorrecta')
-      }
-
-      // Verificar tipo de usuario
-      if (userType === 'DESARROLLADOR' && userData.rol !== 'DESARROLLADOR') {
-        throw new Error('No tienes permisos de desarrollador')
-      }
-
-      if (userType === 'CLIENTE' && userData.rol === 'DESARROLLADOR') {
-        throw new Error('Debes iniciar como desarrollador')
-      }
-
-      // Verificar que el restaurante esté activo
-      if (userData.restaurants && !userData.restaurants.activo && userData.rol !== 'DESARROLLADOR') {
-        throw new Error('Tu cuenta ha sido desactivada. Por favor contacta a soporte.')
-      }
-
-      // Verificar que el restaurante no esté en mantenimiento
-      if (userData.restaurants && userData.restaurants.en_mantenimiento && userData.rol !== 'DESARROLLADOR') {
-        throw new Error('Restaurante en mantenimiento')
-      }
-
-      // Actualizar último login
-      await supabase
-        .from('users')
-        .update({ ultimo_login: new Date().toISOString() })
-        .eq('id', userData.id)
-
-      const userToSave = {
-        id: userData.id,
-        nombre: userData.nombre,
-        email: userData.email,
-        rol: userData.rol,
-        restaurant_id: userData.restaurant_id,
-        permisos: userData.permisos || {}
-      }
-
+      // La sesión nueva se comprueba en el servidor. El navegador recibe únicamente el perfil.
+      const {user:userToSave,restaurant:rest} = await salon('login',{email,password,userType})
       setUser(userToSave)
-      setRestaurant(userData.restaurants)
+      setRestaurant(rest)
       
       localStorage.setItem('crm_user', JSON.stringify(userToSave))
-      localStorage.setItem('crm_restaurant', JSON.stringify(userData.restaurants))
+      localStorage.setItem('crm_restaurant', JSON.stringify(rest))
 
       return { success: true, user: userToSave }
     } catch (error) {
@@ -102,7 +52,8 @@ export const AuthProvider = ({ children }) => {
     }
   }
 
-  const logout = () => {
+  const logout = async () => {
+    try { await salon('logout') } catch { /* Siempre limpiar también la sesión local. */ }
     setUser(null)
     setRestaurant(null)
     localStorage.removeItem('crm_user')
