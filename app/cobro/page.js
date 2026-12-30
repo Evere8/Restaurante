@@ -1,11 +1,14 @@
 'use client'
+import {salon,checkoutDefaults,methods} from '@/lib/salon.mjs'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
 import { useCurrency } from '@/contexts/CurrencyContext'
 import { useTheme } from '@/contexts/ThemeContext'
 import { useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
+import { checkoutAmounts, collectedAmount, paymentFields, readPaidOrder, roundAmount } from '@/lib/checkoutAmounts.mjs'
+import { fetchPaidHistory } from '@/lib/paidHistory.mjs'
 import { checkoutPaymentMethods, paidOrderLabel, paymentMethodLabel } from '@/lib/orderPaymentMethods'
 import Sidebar from '@/components/Sidebar'
 import CustomerSearchInput from '@/components/CustomerSearchInput'
@@ -34,6 +37,10 @@ export default function CobroPage() {
   const [ordersACobrar, setOrdersACobrar] = useState([])
   const [ordersCobrados, setOrdersCobrados] = useState([])
   const [searchCobrados, setSearchCobrados] = useState('')
+  const [visibleCobrados, setVisibleCobrados] = useState(30)
+  const [historyLoading, setHistoryLoading] = useState(true)
+  const [historyError, setHistoryError] = useState(false)
+  const historyRequest = useRef(0)
   const [ordersPendientes, setOrdersPendientes] = useState([])
   const [registeredCustomers, setRegisteredCustomers] = useState([])
   const [selectedOrder, setSelectedOrder] = useState(null)
@@ -60,6 +67,14 @@ export default function CobroPage() {
 
   const [appliedCoupon, setAppliedCoupon] = useState(null)
   const [couponLoading, setCouponLoading] = useState(false)
+  const [tipInput, setTipInput] = useState('')
+  const [processingPayment, setProcessingPayment] = useState(false)
+  const amounts = checkoutAmounts(selectedOrder?.total ?? 0, appliedCoupon, tipInput, currency)
+  const invalidTip = amounts.tip === null
+  const supportsTip = selectedOrder !== null && Object.hasOwn(selectedOrder, 'propina')
+  const change = roundAmount(Number(paymentForm.monto_recibido) - amounts.due, currency)
+  const mixedPaid = Number(paymentForm.monto_efectivo) + Number(paymentForm.monto_tarjeta)
+  const mixedDifference = roundAmount(mixedPaid - amounts.due, currency)
 
   const getOrderClientName = (order) => (
     order.customers?.nombre ||
@@ -73,9 +88,9 @@ export default function CobroPage() {
   const filteredCobrados = ordersCobrados.filter((order) => {
     const query = searchCobrados.trim().toLocaleLowerCase()
     if (!query) return true
-    const amount = Number(order.total) || 0
+    const amount = collectedAmount(order)
     const numericQuery = query.replace(/[^\d]/g, '')
-    const amountMatches = numericQuery && [String(amount), Math.round(amount).toLocaleString('es-PY')]
+    const amountMatches = numericQuery && [String(order.total), String(amount), Math.round(amount).toLocaleString('es-PY')]
       .some((value) => value.replace(/[^\d]/g, '').includes(numericQuery))
     return [order.mesa, order.customers?.nombre, order.customer_nombre, order.factura_nombre]
       .some((value) => String(value || '').toLocaleLowerCase().includes(query)) || amountMatches
@@ -89,10 +104,16 @@ export default function CobroPage() {
 
   useEffect(() => {
     if (user && restaurant) {
+      setOrdersCobrados([])
+      setHistoryLoading(true)
+      setHistoryError(false)
       loadOrders()
       loadRegisteredCustomers()
       const interval = setInterval(loadOrders, 30000)
-      return () => clearInterval(interval)
+      return () => {
+        clearInterval(interval)
+        historyRequest.current += 1
+      }
     }
   }, [user, restaurant])
 
@@ -180,6 +201,7 @@ export default function CobroPage() {
   }
 
   const loadOrders = async () => {
+    const request = ++historyRequest.current
     const { data: aCobrar } = await supabase
       .from('orders')
       .select('*, order_items(*), customers(id, nombre, telefono, ruc)')
@@ -199,19 +221,21 @@ export default function CobroPage() {
 
     setOrdersPendientes(pendientes || [])
 
-    // Cargar pedidos cobrados de los últimos 30 días
-    const thirtyDaysAgo = new Date()
-    thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30)
-
-    const { data: cobrados } = await supabase
-      .from('orders')
-      .select('*, order_items(*), customers(nombre, telefono, ruc)')
-      .eq('restaurant_id', restaurant.id)
-      .eq('estado', 'PAGADO')
-      .gte('created_at', thirtyDaysAgo.toISOString())
-      .order('fecha_pago', { ascending: false })
-
-    setOrdersCobrados(cobrados || [])
+    // Cargar el historial por fecha efectiva de cobro, en páginas para no
+    // perder facturas cuando se supera el máximo de filas de Supabase.
+    if (request !== historyRequest.current) return
+    try {
+      const cobrados = await fetchPaidHistory(supabase, restaurant.id)
+      if (request !== historyRequest.current) return
+      setOrdersCobrados(cobrados.map(order => readPaidOrder(order, formatCurrency)))
+      setHistoryError(false)
+    } catch (error) {
+      if (request !== historyRequest.current) return
+      console.error('Error cargando historial de cobrados:', error)
+      setHistoryError(true)
+    } finally {
+      if (request === historyRequest.current) setHistoryLoading(false)
+    }
   }
 
   const loadFacturaConfigForPdf = async (defaultConfig) => {
@@ -244,8 +268,14 @@ export default function CobroPage() {
     return facturaConfig
   }
 
+  // El consumo neto ya excluye la propina. Usar el mismo total en las tres copias.
+  const ajustarDescuento=(items,total)=>{
+    const diferencia=Math.round(items.reduce((n,i)=>n+i.valorVenta,0)-Number(total))
+    if(diferencia>0)items.push({codigo:'',cantidad:1,descripcion:'Descuento',precioUnitario:-diferencia,tipoIva:'IVA_10',valorVenta:-diferencia})
+  }
+
   // Regenerar la factura de un pedido ya cobrado para volver a descargarla.
-  const handleDownloadFacturaCobrada = async (order) => {
+  const handleDownloadFacturaCobrada = async (order, antesDeCobrar=false) => {
     try {
       if (!order) return
 
@@ -275,6 +305,7 @@ export default function CobroPage() {
         valorVenta: Math.round((item.precio_unitario || 0) * (item.cantidad || 0))
       }))
 
+      ajustarDescuento(itemsFactura,order.total)
       const totales = calcularTotalesFactura(itemsFactura)
       const nombreCliente = order.factura_nombre || order.customers?.nombre || order.customer_nombre || 'CONSUMIDOR FINAL'
       const rucCliente = order.factura_ruc || order.customers?.ruc || order.customer_ruc || order.customers?.telefono || order.customer_telefono || 'X'
@@ -300,7 +331,7 @@ export default function CobroPage() {
       link.click()
       document.body.removeChild(link)
       URL.revokeObjectURL(url)
-      toast.success('Factura descargada')
+      toast.success(antesDeCobrar?'PDF preparado. La cuenta sigue sin cobrar.':'Factura descargada')
     } catch (error) {
       console.error('Error generando factura:', error)
       toast.error('Error al generar la factura')
@@ -329,6 +360,7 @@ export default function CobroPage() {
 
       // Calcular totales
       const totalVentas = todaysOrders.reduce((sum, o) => sum + parseFloat(o.total || 0), 0)
+      const totalPropinas = todaysOrders.reduce((sum, order) => sum + Number(order.propina ?? 0), 0)
       const totalPedidos = todaysOrders.length
 
       // Crear contenido CSV (compatible con Excel)
@@ -337,16 +369,18 @@ export default function CobroPage() {
       csvContent += `Fecha: ${today.toLocaleDateString('es-PY')}\n`
       csvContent += `Restaurante: ${restaurant?.nombre || 'N/A'}\n\n`
       csvContent += `Total Pedidos: ${totalPedidos}\n`
-      csvContent += `Total Ventas: ${formatCurrency(totalVentas)}\n\n`
+      csvContent += `Total Ventas: ${formatCurrency(totalVentas)}\n`
+      csvContent += `Propinas: ${formatCurrency(totalPropinas)}\n`
+      csvContent += `Total cobrado: ${formatCurrency(totalVentas + totalPropinas)}\n\n`
       csvContent += 'DETALLE DE VENTAS\n'
-      csvContent += 'Pedido ID,Hora,Tipo,Mesa,Método Pago,Productos,Cantidad,Total\n'
+      csvContent += 'Pedido ID,Hora,Tipo,Mesa,Método Pago,Productos,Cantidad,Consumo,Propina,Total cobrado\n'
 
       todaysOrders.forEach(order => {
         const hora = new Date(order.fecha_pago).toLocaleTimeString('es-PY', { hour: '2-digit', minute: '2-digit' })
         const productos = order.order_items?.map(i => `${i.cantidad}x ${i.nombre_item_snapshot?.replace(/,/g, ' ')}`).join(' | ') || 'N/A'
         const cantidadItems = order.order_items?.reduce((sum, i) => sum + i.cantidad, 0) || 0
 
-        csvContent += `${order.id.slice(0, 8)},${hora},${order.tipo},${order.mesa || 'N/A'},${order.metodo_pago},${productos},${cantidadItems},${order.total}\n`
+        csvContent += `${order.id.slice(0, 8)},${hora},${order.tipo},${order.mesa || 'N/A'},${order.metodo_pago},${productos},${cantidadItems},${order.total},${order.propina ?? 0},${collectedAmount(order)}\n`
       })
 
       csvContent += '\n\nDETALLE POR PRODUCTO\n'
@@ -456,8 +490,29 @@ export default function CobroPage() {
     }
   }
 
+  const [tableRequest,setTableRequest] = useState(null)
+  const [checkingRequest,setCheckingRequest] = useState(false)
+  const [requestError,setRequestError] = useState('')
+  useEffect(()=>{
+    if(!paymentDialogOpen||!selectedOrder?.id||selectedOrder.estado!=='ENTREGADO')return
+    const controller=new AbortController()
+    salon('invoice',{local:restaurant.id, order:selectedOrder.id},controller.signal).then(data=>{
+      if(controller.signal.aborted)return
+      if(data){
+        setTableRequest(data)
+        setPaymentForm(f=>({...f,...checkoutDefaults(data),metodo_pago:selectedOrder.metodo_pago||data.metodo}))
+      }
+    }).catch(e=>{if(!controller.signal.aborted)setRequestError(e.message)})
+      .finally(()=>{if(!controller.signal.aborted)setCheckingRequest(false)})
+    return()=>controller.abort()
+  },[paymentDialogOpen,selectedOrder?.id,restaurant?.id])
+
   const openPaymentDialog = (order) => {
+    setTableRequest(null)
+    setRequestError('')
+    setCheckingRequest(order.estado==='ENTREGADO')
     setSelectedOrder(order)
+    setTipInput('')
     setPaymentForm({
       customer_nombre: order.customers?.nombre || order.customer_nombre || '',
       customer_telefono: order.customers?.telefono || order.customer_telefono || '',
@@ -530,28 +585,6 @@ export default function CobroPage() {
     setCouponLoading(false)
   }
 
-  const calculateDiscount = () => {
-    if (!appliedCoupon) return 0
-    if (appliedCoupon.tipo === 'PORCENTAJE') {
-      return (selectedOrder.total * appliedCoupon.valor) / 100
-    } else {
-      return appliedCoupon.valor
-    }
-  }
-
-  const calculateFinalTotal = () => {
-    if (!selectedOrder) return 0
-    const discount = calculateDiscount()
-    return Math.max(0, selectedOrder.total - discount)
-  }
-
-  // Calcular vuelto
-  const calculateVuelto = () => {
-    const montoRecibido = parseFloat(paymentForm.monto_recibido) || 0
-    const total = calculateFinalTotal()
-    return montoRecibido - total
-  }
-
   const buscarClientePorRUC = async (ruc) => {
     if (!ruc || ruc.length < 3) return
 
@@ -599,7 +632,7 @@ export default function CobroPage() {
   }
 
   // Generar Recibo PDF
-  const generarReciboPDF = async (orderItems, total) => {
+  const generarReciboPDF = async (orderItems, { total, tip, due }) => {
     try {
       const { jsPDF } = await import('jspdf')
 
@@ -695,11 +728,20 @@ export default function CobroPage() {
       doc.line(config.marginLeft, y, config.pageWidth - config.marginLeft, y)
       y += 4
 
+      if (tip > 0) {
+        doc.text('Consumo', config.marginLeft, y)
+        doc.text(formatearNumeroRecibo(total), config.pageWidth - config.marginLeft, y, { align: 'right' })
+        y += 4
+        doc.text('Propina', config.marginLeft, y)
+        doc.text(formatearNumeroRecibo(tip), config.pageWidth - config.marginLeft, y, { align: 'right' })
+        y += 5
+      }
+
       // Total
       doc.setFont('helvetica', 'bold')
       doc.setFontSize(10)
       doc.text('TOTAL:', config.marginLeft, y)
-      doc.text(formatearNumeroRecibo(total), config.pageWidth - config.marginLeft, y, { align: 'right' })
+      doc.text(formatearNumeroRecibo(due), config.pageWidth - config.marginLeft, y, { align: 'right' })
       y += 6
 
       // Mensaje de agradecimiento
@@ -757,6 +799,7 @@ export default function CobroPage() {
   })
 
   const formatearNumeroRecibo = (numero) => {
+    if (currency !== 'PYG') return formatCurrency(numero)
     return new Intl.NumberFormat('es-PY', {
       minimumFractionDigits: 0,
       maximumFractionDigits: 0
@@ -1012,32 +1055,39 @@ export default function CobroPage() {
   }
 
   const handleProcessPayment = async () => {
+    if (processingPayment || invalidTip || checkingRequest) return
+    if (paymentForm.generar_factura && (!paymentForm.factura_ruc?.trim() || !paymentForm.factura_nombre?.trim())) {
+      toast.error('Completá el RUC o C.I. y el nombre de la factura.')
+      return
+    }
     if (!paymentForm.metodo_pago) {
       toast.error('Selecciona un método de pago')
       return
     }
 
-    // Validar vuelto si es efectivo
-    if (paymentForm.metodo_pago === 'EFECTIVO' && paymentForm.monto_recibido) {
-      const vuelto = calculateVuelto()
-      if (vuelto < 0) {
-        toast.error('El monto recibido es menor al total')
-        return
-      }
+    if (paymentForm.metodo_pago === 'EFECTIVO' && paymentForm.monto_recibido && change < 0) {
+      toast.error('El monto recibido es menor al total')
+      return
     }
 
-    // Validar montos de pago MIXTO
     if (paymentForm.metodo_pago === 'MIXTO') {
-      const efectivo = parseFloat(paymentForm.monto_efectivo) || 0
-      const tarjeta = parseFloat(paymentForm.monto_tarjeta) || 0
-      const suma = efectivo + tarjeta
-      const total = calculateFinalTotal()
-      if (suma < total - 0.01) {
-        toast.error(`Falta ${formatCurrency(total - suma)} para completar el pago`)
+      const parts = [paymentForm.monto_efectivo, paymentForm.monto_tarjeta].map(Number)
+      if (parts.some(part => !Number.isFinite(part) || part < 0 || part !== roundAmount(part, currency))) {
+        toast.error('Revisá los importes del pago mixto')
         return
       }
     }
+    if (paymentForm.metodo_pago === 'MIXTO' && mixedDifference < 0) {
+      toast.error(`Falta ${formatCurrency(-mixedDifference)} para completar el pago`)
+      return
+    }
 
+    const payment = paymentFields(paymentForm, amounts.tip, supportsTip, formatCurrency)
+    if (payment.metodo_pago.length > 50 || (amounts.tip > 0 && readPaidOrder(payment, formatCurrency).propina !== amounts.tip)) {
+      toast.error('No se pudo registrar el detalle del pago. Revisá el método y los importes.')
+      return
+    }
+    setProcessingPayment(true)
     try {
       let customerId = selectedOrder.customer_id
 
@@ -1133,27 +1183,21 @@ export default function CobroPage() {
         }
       }
 
-      const finalTotal = calculateFinalTotal()
-
-      // Construir método de pago descriptivo para MIXTO
-      let metodoPagoFinal = paymentForm.metodo_pago
-      if (paymentForm.metodo_pago === 'MIXTO') {
-        const ef = parseFloat(paymentForm.monto_efectivo) || 0
-        const tj = parseFloat(paymentForm.monto_tarjeta) || 0
-        metodoPagoFinal = `MIXTO (Ef: ${formatCurrency(ef)} + QR/Tar: ${formatCurrency(tj)})`
-      }
-
       const { error: orderError } = await supabase
         .from('orders')
         .update({
           customer_id: customerId,
           customer_nombre: paymentForm.customer_nombre || null,
           estado: 'PAGADO',
-          metodo_pago: metodoPagoFinal,
+          ...payment,
           fecha_pago: new Date().toISOString(),
-          total: finalTotal
+          total: amounts.total
         })
         .eq('id', selectedOrder.id)
+        .eq('restaurant_id', restaurant.id)
+        .eq('estado', selectedOrder.estado)
+        .select('id')
+        .single()
 
       if (orderError) throw orderError
 
@@ -1198,6 +1242,7 @@ export default function CobroPage() {
             valorVenta: Math.round(item.precio_unitario * item.cantidad)
           }))
 
+          ajustarDescuento(itemsFactura,amounts.total)
           const totales = calcularTotalesFactura(itemsFactura)
 
           const facturaData = {
@@ -1230,7 +1275,7 @@ export default function CobroPage() {
       // Generar recibo si está marcado
       if (paymentForm.generar_recibo && orderItems && orderItems.length > 0) {
         try {
-          const pdfBlob = await generarReciboPDF(orderItems, finalTotal)
+          const pdfBlob = await generarReciboPDF(orderItems, amounts)
           await imprimirPdfBlob(pdfBlob)
           toast.success('Recibo enviado a impresión')
         } catch (reciboError) {
@@ -1239,14 +1284,10 @@ export default function CobroPage() {
         }
       }
 
-      // Mostrar vuelto si es efectivo
-      if (paymentForm.metodo_pago === 'EFECTIVO' && paymentForm.monto_recibido) {
-        const vuelto = calculateVuelto()
-        if (vuelto > 0) {
-          toast.success(`¡Pago procesado! Vuelto: ${formatCurrency(vuelto)}`, { duration: 5000 })
-        } else {
-          toast.success('¡Pago procesado exitosamente!')
-        }
+      const vuelto = paymentForm.metodo_pago === 'MIXTO' ? mixedDifference
+        : paymentForm.metodo_pago === 'EFECTIVO' ? change : 0
+      if (vuelto > 0) {
+        toast.success(`¡Pago procesado! Vuelto: ${formatCurrency(vuelto)}`, { duration: 5000 })
       } else {
         toast.success('¡Pago procesado exitosamente!')
       }
@@ -1259,6 +1300,8 @@ export default function CobroPage() {
     } catch (error) {
       console.error('Error procesando pago:', error)
       toast.error('Error al procesar pago')
+    } finally {
+      setProcessingPayment(false)
     }
   }
 
@@ -1522,21 +1565,22 @@ export default function CobroPage() {
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
               <Input
                 value={searchCobrados}
-                onChange={(event) => setSearchCobrados(event.target.value)}
+                onChange={(event) => { setSearchCobrados(event.target.value); setVisibleCobrados(30) }}
                 placeholder="Buscar por mesa, nombre de factura o monto..."
                 aria-label="Buscar pedidos cobrados por mesa, nombre de factura o monto"
                 className="pl-9"
               />
             </div>
             {/* Header con botón de exportar */}
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
               <div className="flex items-center space-x-2">
                 <Calendar className="h-5 w-5 text-gray-500" />
-                <span className="text-gray-600">Últimos 30 días</span>
+                <span className="text-gray-600">Últimos 2 meses</span>
                 <Badge variant="outline">{ordersCobrados.length} pedidos</Badge>
               </div>
               <Button
                 onClick={exportDailySalesToExcel}
+                disabled={historyLoading || historyError}
                 className="bg-green-600 hover:bg-green-700"
               >
                 <Download className="mr-2 h-4 w-4" />
@@ -1545,14 +1589,14 @@ export default function CobroPage() {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {filteredCobrados.map(order => (
+              {filteredCobrados.slice(0, visibleCobrados).map(order => (
                 <Card key={order.id} className="border border-gray-200 hover:shadow-md transition-shadow">
                   <CardHeader className="bg-gradient-to-r from-gray-50 to-green-50 pb-2">
                     <div className="flex items-start justify-between">
                       <div>
                         <CardTitle className="text-lg">{getOrderClientName(order)}</CardTitle>
                         <p className="text-sm text-gray-600 mt-1">
-                          Pagado: {new Date(order.fecha_pago).toLocaleString('es-ES')}
+                          {order.fecha_pago ? 'Pagado:' : 'Creado (sin fecha de pago):'} {new Date(order.fecha_pago || order.created_at).toLocaleString('es-PY', { timeZone: 'America/Asuncion' })}
                         </p>
                       </div>
                       <Badge className="bg-green-500">PAGADO</Badge>
@@ -1598,9 +1642,21 @@ export default function CobroPage() {
                       </div>
                     </div>
 
-                    <div className="border-t pt-2 flex justify-between items-center">
-                      <span className="font-bold">Total:</span>
-                      <span className="text-xl font-bold text-green-600">{formatCurrency(order.total)}</span>
+                    <div className="border-t pt-2 space-y-1">
+                      {Number(order.propina) > 0 && (
+                        <>
+                          <div className="flex justify-between text-sm">
+                            <span>Consumo</span><span>{formatCurrency(order.total)}</span>
+                          </div>
+                          <div className="flex justify-between text-sm">
+                            <span>Propina</span><span>{formatCurrency(order.propina)}</span>
+                          </div>
+                        </>
+                      )}
+                      <div className="flex justify-between items-center">
+                        <span className="font-bold">Total cobrado</span>
+                        <span className="text-xl font-bold text-green-600">{formatCurrency(collectedAmount(order))}</span>
+                      </div>
                     </div>
 
                     <Button
@@ -1616,11 +1672,19 @@ export default function CobroPage() {
               ))}
             </div>
 
-            {filteredCobrados.length === 0 && (
+            {historyError && <p role="alert" className="my-3 text-sm text-amber-700">No se pudo actualizar todo el historial. Volvé a intentar. <Button variant="outline" size="sm" onClick={loadOrders}>Actualizar</Button></p>}
+            {historyLoading && <p role="status" className="py-3 text-sm text-gray-600">Cargando historial de facturas...</p>}
+            {filteredCobrados.length > visibleCobrados && (
+              <div className="flex flex-col items-center gap-2 py-4">
+                <span className="text-sm text-gray-600">Mostrando {visibleCobrados} de {filteredCobrados.length} pedidos</span>
+                <Button variant="outline" onClick={() => setVisibleCobrados(current => current + 30)}>Ver más cobrados</Button>
+              </div>
+            )}
+            {!historyLoading && !historyError && filteredCobrados.length === 0 && (
               <Card>
                 <CardContent className="py-12 text-center">
                   <CheckCircle className="h-12 w-12 text-gray-400 mx-auto mb-3" />
-                  <p className="text-gray-600">{searchCobrados ? 'No se encontraron pedidos cobrados' : 'No hay pedidos cobrados en los últimos 30 días'}</p>
+                  <p className="text-gray-600">{searchCobrados ? 'No se encontraron pedidos cobrados' : 'No hay pedidos cobrados en los últimos 2 meses'}</p>
                 </CardContent>
               </Card>
             )}
@@ -1643,14 +1707,19 @@ export default function CobroPage() {
       </div>
 
       {/* Dialog de Pago */}
-      <Dialog open={paymentDialogOpen} onOpenChange={setPaymentDialogOpen}>
+      <Dialog open={paymentDialogOpen} onOpenChange={(open) => !processingPayment && setPaymentDialogOpen(open)}>
         <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle>Procesar Pago</DialogTitle>
             </DialogHeader>
 
             {selectedOrder && (
-              <div className="space-y-4">
+              <fieldset disabled={processingPayment||checkingRequest} className="min-w-0 space-y-4" aria-label="Datos del cobro">
+                {checkingRequest&&<p role="status">Consultando solicitud de la mesa…</p>}
+                {requestError&&<p role="alert" className="bg-amber-50 text-amber-900 p-3 text-sm">No se pudo leer la solicitud. {requestError} Verificá los datos con el cliente.</p>}
+                {tableRequest&&<div className="p-3 text-sm text-blue-900 bg-blue-50 rounded-lg"><b>Mesa {selectedOrder.mesa} · {methods[tableRequest.metodo]}</b>
+                 <p>{tableRequest.ruc?'Factura solicitada. ':''}{tableRequest.metodo.startsWith('TARJETA')?'Llevar POS. ':tableRequest.metodo==='QR'?'Llevar QR. ':''}Verificá los datos y confirmá el pago solo después de recibirlo.</p>
+                </div>}
                 <datalist id="clientes-registrados">
                   {registeredCustomers.map((customer) => (
                     <option key={customer.id} value={customer.nombre || ''}>
@@ -1820,25 +1889,82 @@ export default function CobroPage() {
                       </p>
                     </div>
                   )}
+                </div>
 
-                  {appliedCoupon && (
-                    <div className="bg-orange-50 p-3 rounded-lg space-y-1">
+                <div className="border-t pt-4 space-y-2">
+                  <div className="flex min-h-8 flex-wrap items-center justify-between gap-1">
+                    <Label htmlFor="propina" className="flex items-center">
+                      <Coins aria-hidden="true" className="mr-2 h-4 w-4" />
+                      Propina (opcional)
+                    </Label>
+                    {tipInput && (
+                      <Button type="button" size="sm" variant="ghost" onClick={() => setTipInput('')}>
+                        Quitar propina
+                      </Button>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-gray-500 pointer-events-none">
+                      {currency === 'PYG' ? 'Gs' : currency}
+                    </span>
+                    <Input
+                      id="propina"
+                      type="text"
+                      inputMode={currency === 'PYG' ? 'numeric' : 'decimal'}
+                      autoComplete="off"
+                      placeholder={currency === 'PYG' ? '0' : '0,00'}
+                      value={tipInput}
+                      onChange={(event) => setTipInput(event.target.value)}
+                      aria-invalid={invalidTip}
+                      aria-describedby={invalidTip ? 'propina-error' : undefined}
+                      className="pl-14 text-right font-semibold tabular-nums aria-invalid:border-red-500"
+                    />
+                  </div>
+                  {invalidTip && (
+                    <p id="propina-error" role="alert" className="text-sm text-red-600">
+                      {currency === 'PYG'
+                        ? 'Ingresá un importe de 0 a 99.999.999 Gs, sin decimales.'
+                        : 'Ingresá de 0 a 99999999,99 con hasta dos decimales.'}
+                    </p>
+                  )}
+                  {!invalidTip && (appliedCoupon || amounts.tip > 0) && (
+                    <div className="bg-orange-50 p-3 rounded-lg space-y-1 tabular-nums" aria-live="polite">
                       <div className="flex justify-between text-sm">
-                        <span>Subtotal:</span>
-                        <span>{formatCurrency(selectedOrder.total)}</span>
+                        <span>Subtotal</span><span>{formatCurrency(selectedOrder.total)}</span>
                       </div>
-                      <div className="flex justify-between text-sm text-green-600 font-semibold">
-                        <span>Descuento:</span>
-                        <span>-{formatCurrency(calculateDiscount())}</span>
-                      </div>
-                      <div className="flex justify-between font-bold text-lg border-t pt-1">
-                        <span>Total:</span>
-                        <span className="text-orange-600">{formatCurrency(calculateFinalTotal())}</span>
+                      {appliedCoupon && (
+                        <div className="flex justify-between text-sm text-green-700 font-semibold">
+                          <span>Descuento</span><span>−{formatCurrency(amounts.discount)}</span>
+                        </div>
+                      )}
+                      {amounts.tip > 0 && (
+                        <div className="flex justify-between text-sm">
+                          <span>Propina</span><span>+{formatCurrency(amounts.tip)}</span>
+                        </div>
+                      )}
+                      <div className="flex flex-wrap justify-between gap-x-2 font-bold text-lg border-t pt-1">
+                        <span>Total a cobrar</span>
+                        <span className="text-orange-700">{formatCurrency(amounts.due)}</span>
                       </div>
                     </div>
                   )}
+                  {paymentForm.generar_factura && amounts.tip > 0 && (
+                    <p className="text-xs text-gray-600">La propina se cobra aparte y no se incluye en la factura.</p>
+                  )}
                 </div>
 
+                {tableRequest && paymentForm.generar_factura && (
+                  <div className="space-y-2">
+                    <Button type="button" variant="outline" className="w-full"
+                      disabled={!paymentForm.factura_ruc.trim()||!paymentForm.factura_nombre.trim()||invalidTip}
+                      onClick={()=>handleDownloadFacturaCobrada({...selectedOrder,total:amounts.total,
+                        factura_ruc:paymentForm.factura_ruc,factura_nombre:paymentForm.factura_nombre,
+                        factura_condicion:paymentForm.factura_condicion,fecha_pago:new Date().toISOString()},true)}>
+                      <FileText className="w-4 h-4 mr-2"/>Preparar factura para llevar
+                    </Button>
+                    <p className="text-xs text-slate-600">Descarga el PDF sin registrar el pago. Revisá el descuento antes de imprimir. Al cobrar se descarga otra copia.</p>
+                  </div>
+                )}
                 {/* Método de Pago */}
                 <div className="space-y-2 border-t pt-4">
                   <Label>Método de Pago *</Label>
@@ -1889,45 +2015,22 @@ export default function CobroPage() {
                       </div>
                     </div>
 
-                    <div className="bg-white p-3 rounded-lg border">
-                      <div className="flex justify-between text-sm mb-1">
-                        <span>Total a pagar:</span>
-                        <span className="font-semibold">{formatCurrency(calculateFinalTotal())}</span>
+                    {!invalidTip && (
+                      <div className="bg-white p-3 rounded-lg border">
+                        <div className="flex justify-between text-sm mb-1">
+                          <span>Total a pagar:</span>
+                          <span className="font-semibold">{formatCurrency(amounts.due)}</span>
+                        </div>
+                        <div className="flex justify-between text-sm mb-1">
+                          <span>Suma ingresada:</span>
+                          <span className="font-semibold">{formatCurrency(mixedPaid)}</span>
+                        </div>
+                        <div className={`flex justify-between text-sm pt-2 border-t font-bold ${mixedDifference < 0 ? 'text-red-600' : mixedDifference > 0 ? 'text-amber-600' : 'text-green-600'}`}>
+                          <span>{mixedDifference < 0 ? 'Falta' : mixedDifference > 0 ? 'Vuelto' : '✓ Coincide'}</span>
+                          <span>{mixedDifference === 0 ? 'OK' : formatCurrency(Math.abs(mixedDifference))}</span>
+                        </div>
                       </div>
-                      <div className="flex justify-between text-sm mb-1">
-                        <span>Suma ingresada:</span>
-                        <span className="font-semibold">
-                          {formatCurrency((parseFloat(paymentForm.monto_efectivo) || 0) + (parseFloat(paymentForm.monto_tarjeta) || 0))}
-                        </span>
-                      </div>
-                      {(() => {
-                        const suma = (parseFloat(paymentForm.monto_efectivo) || 0) + (parseFloat(paymentForm.monto_tarjeta) || 0)
-                        const total = calculateFinalTotal()
-                        const diff = suma - total
-                        if (Math.abs(diff) < 0.01) {
-                          return (
-                            <div className="flex justify-between text-sm pt-2 border-t text-green-600 font-bold">
-                              <span>✓ Coincide</span>
-                              <span>OK</span>
-                            </div>
-                          )
-                        } else if (diff < 0) {
-                          return (
-                            <div className="flex justify-between text-sm pt-2 border-t text-red-600 font-bold">
-                              <span>Falta:</span>
-                              <span>{formatCurrency(Math.abs(diff))}</span>
-                            </div>
-                          )
-                        } else {
-                          return (
-                            <div className="flex justify-between text-sm pt-2 border-t text-amber-600 font-bold">
-                              <span>Sobra (vuelto):</span>
-                              <span>{formatCurrency(diff)}</span>
-                            </div>
-                          )
-                        }
-                      })()}
-                    </div>
+                    )}
                   </div>
                 )}
 
@@ -1940,7 +2043,7 @@ export default function CobroPage() {
                     </div>
 
                     <div className="space-y-2">
-                      <Label className="text-sm">Monto Recibido (Gs)</Label>
+                      <Label className="text-sm">Monto Recibido ({currency === 'PYG' ? 'Gs' : currency})</Label>
                       <Input
                         type="number"
                         value={paymentForm.monto_recibido}
@@ -1950,19 +2053,19 @@ export default function CobroPage() {
                       />
                     </div>
 
-                    {paymentForm.monto_recibido && (
+                    {!invalidTip && paymentForm.monto_recibido && (
                       <div className="bg-white p-3 rounded-lg border">
                         <div className="flex justify-between text-sm mb-1">
                           <span>Total a pagar:</span>
-                          <span className="font-semibold">{formatCurrency(calculateFinalTotal())}</span>
+                          <span className="font-semibold">{formatCurrency(amounts.due)}</span>
                         </div>
                         <div className="flex justify-between text-sm mb-2">
                           <span>Monto recibido:</span>
                           <span className="font-semibold">{formatCurrency(parseFloat(paymentForm.monto_recibido) || 0)}</span>
                         </div>
-                        <div className={`flex justify-between text-lg font-bold pt-2 border-t ${calculateVuelto() >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+                        <div className={`flex justify-between text-lg font-bold pt-2 border-t ${change >= 0 ? 'text-green-600' : 'text-red-600'}`}>
                           <span>VUELTO:</span>
-                          <span>{formatCurrency(Math.abs(calculateVuelto()))} {calculateVuelto() < 0 ? '(Falta)' : ''}</span>
+                          <span>{formatCurrency(Math.abs(change))} {change < 0 ? '(Falta)' : ''}</span>
                         </div>
                       </div>
                     )}
@@ -1970,29 +2073,23 @@ export default function CobroPage() {
                 )}
 
                 <Button
-                  className="w-full hover:opacity-90 py-6 text-lg"
+                  className="w-full h-auto min-h-12 whitespace-normal hover:opacity-90 py-3 text-base"
                   style={{ backgroundColor: themeColors.secondary }}
                   onClick={handleProcessPayment}
-                  disabled={paymentForm.generar_factura && (!paymentForm.factura_ruc || !paymentForm.factura_nombre)}
+                  disabled={processingPayment || invalidTip || couponLoading || (paymentForm.generar_factura && (!paymentForm.factura_ruc || !paymentForm.factura_nombre))}
                 >
-                  {paymentForm.generar_factura ? (
+                  {processingPayment ? 'Procesando…' : invalidTip ? 'Revisá la propina' : (
                     <>
-                      <FileText className="mr-2 h-5 w-5" />
-                      Procesar Pago - {formatCurrency(calculateFinalTotal())} y Descargar Factura
-                    </>
-                  ) : paymentForm.generar_recibo ? (
-                    <>
-                      <Receipt className="mr-2 h-5 w-5" />
-                      Procesar Pago - {formatCurrency(calculateFinalTotal())} e Imprimir Recibo
-                    </>
-                  ) : (
-                    <>
-                      <CreditCard className="mr-2 h-5 w-5" />
-                      Procesar Pago - {formatCurrency(calculateFinalTotal())}
+                      {paymentForm.generar_factura ? <FileText /> : paymentForm.generar_recibo ? <Receipt /> : <CreditCard />}
+                      <span>
+                        Procesar Pago - {formatCurrency(amounts.due)}
+                        {paymentForm.generar_factura && ' y Descargar Factura'}
+                        {paymentForm.generar_recibo && ' e Imprimir Recibo'}
+                      </span>
                     </>
                   )}
                 </Button>
-              </div>
+              </fieldset>
             )}
         </DialogContent>
       </Dialog>
