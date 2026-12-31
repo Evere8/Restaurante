@@ -40,6 +40,31 @@ test('Voz paraguaya, repeticiones y alternativas sin borrar las cantidades', () 
     'caja de ayer',
   )
 })
+test('El dictado de «mostrame» separado no se confunde con el cliente de la factura', () => {
+  const now = new Date('2026-12-31T14:00:00Z')
+  for (const start of ['Vostra me', 'Vostrame', 'Mostrá me', 'Bostrame', 'Muestra me']) {
+    const text = clearSpeech(start + ' todas las facturas del mes de octubre de Lucía Seballos.')
+    assert.equal(text, 'Mostrame todas las facturas del mes de octubre de Lucía Seballos.')
+    const range = invoiceQuery(text, now)
+    assert.deepEqual(range, { name: 'lucia seballos', start: '2026-10-01', end: '2026-10-31' })
+    assert.ok(matchName({ factura_nombre: 'Lucía Ceballos' }, range.name, true))
+    assert.ok(!matchName({ factura_nombre: 'Lucía Ceballos' }, range.name))
+  }
+  assert.equal(clearSpeech('Pedido para Vostra Me'), 'Pedido para Vostra Me')
+  assert.equal(clearSpeech('No me cobres la mesa dos'), 'No me cobres la mesa dos')
+  assert.equal(clearSpeech('“Mostra me las ventas de ayer.”'), 'Mostrame las ventas de ayer.')
+})
+test('Marmolada con sílaba extra conserva la cantidad, la mesa y el estado de pago', () => {
+  const menu = [{ id: randomUUID(), nombre: 'Marmolada' }]
+  const text = clearSpeech('Creame un pedido con dos marromoladas para la mesa dos, no pagó.')
+  const draft = orderDraft(text, menu)
+  assert.equal(draft.mesa, '2')
+  assert.equal(draft.method, '')
+  assert.equal(draft.lines.length, 1)
+  assert.equal(draft.lines[0].id, menu[0].id)
+  assert.equal(draft.lines[0].cantidad, 2)
+  assert.equal(clearSpeech('Factura de Marromolada'), 'Factura de Marromolada')
+})
 test('Las sugerencias fonéticas nunca fijan un producto que no se dictó con exactitud', () => {
   const m = [
     { id: randomUUID(), nombre: 'Empanada de carne' },
