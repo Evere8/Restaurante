@@ -1,4 +1,7 @@
-import {administrar} from '@/lib/equipoServer.mjs'
+import { interpretar, transicion, etiquetas } from '@/lib/vozEquipo.mjs'
+import { canAdvance, statusQuery, chartRange, cashQuery, pending, series } from '@/lib/vozTablero.mjs'
+import { readPaidOrder } from '@/lib/checkoutAmounts.mjs'
+import { administrar } from '@/lib/equipoServer.mjs'
 import { NextResponse } from 'next/server'
 import { createHash, randomBytes } from 'node:crypto'
 import { createClient } from '@supabase/supabase-js'
@@ -128,7 +131,9 @@ async function sales(db, local, start, end, publicRank = false, options = {}) {
   const rows = []
   const fields = publicRank
     ? 'id,order_items(menu_item_id,cantidad)'
-    : 'id,total,metodo_pago,fecha_pago,customer_nombre,nombre_cuenta,customers(nombre,restaurant_id),order_items(nombre_item_snapshot,cantidad)'
+    : options.chart
+      ? 'id,total,metodo_pago,fecha_pago,order_items(menu_item_id,nombre_item_snapshot,cantidad)'
+      : 'id,total,metodo_pago,fecha_pago,customer_nombre,nombre_cuenta,customers(nombre,restaurant_id),order_items(nombre_item_snapshot,cantidad)'
   let withTip = !publicRank
   for (let offset = 0; ; offset += 300) {
     const query = () =>
@@ -150,9 +155,45 @@ async function sales(db, local, start, end, publicRank = false, options = {}) {
     rows.push(...batch)
     if (batch.length < 300) break
   }
+  if (options.chart) {
+    const costs = new Map()
+    if (options.chart.metric === 'ganancia') {
+      for (let offset = 0; ; offset += 500) {
+        const page = await read(
+          db
+            .from('menu_items')
+            .select('id,coste')
+            .eq('restaurant_id', local)
+            .order('id')
+            .range(offset, offset + 499),
+        )
+        for (const it of page) costs.set(it.id, it.coste)
+        if (page.length < 500) break
+      }
+    }
+    return { start, end, points: series(rows, options.chart, costs, start, end) }
+  }
   if (!publicRank) {
     for (const row of rows) if (row.customers?.restaurant_id !== local) row.customers = null
-    return summary(filterSales(rows, options), start === end, options.limit)
+    const selected = filterSales(rows, options)
+    const result = summary(selected, start === end, options.limit)
+    if (options.details) {
+      result.detail = selected
+        .sort((a, b) => b.fecha_pago.localeCompare(a.fecha_pago))
+        .slice(0, 30)
+        .map((row) => {
+          const o = readPaidOrder(row, String)
+          return {
+            id: o.id,
+            name: customerName(o),
+            date: o.fecha_pago,
+            total: Number(o.total),
+            tip: Number(o.propina || 0),
+            method: o.metodo_pago?.split(/[ (]/)[0],
+          }
+        })
+    }
+    return result
   }
   const counts = new Map()
   for (const o of rows)
@@ -203,6 +244,9 @@ function limit(req, action) {
     ranking: 200,
     report: 60,
     voiceInvoices: 60,
+    voicePending: 60,
+    voiceStatus: 60,
+    chart: 36,
     voiceMenu: 80,
     voiceCreate: 60,
   }[action]
@@ -501,9 +545,81 @@ async function voiceInvoices(db, b) {
 
 async function team(db, b, session) {
   const u = await staff(db, session, b)
-  if (["teamList","teamCreate","teamDelete","teamShift"].includes(b.action)) return json(await administrar(db,b,u,read))
+  if (['teamList', 'teamCreate', 'teamDelete', 'teamShift'].includes(b.action))
+    return json(await administrar(db, b, u, read))
   const { action, local } = b
   const rights = voiceRights(u)
+  if (action === 'voiceStatus') {
+    check(canAdvance(u), 'Sin permiso para cambiar pedidos.', 403)
+    const query = trim(b.query, 180)
+    check(statusQuery(query), 'Indicá el estado y la mesa.')
+    const rows = await read(
+      db
+        .from('orders')
+        .select('id,estado,mesa,customer_nombre,nombre_cuenta,customers(nombre,restaurant_id)')
+        .eq('restaurant_id', local)
+        .gte('created_at', since(48))
+        .in('estado', ['NUEVO', 'PREPARANDO', 'LISTO'])
+        .limit(501),
+    )
+    check(rows.length < 501, 'Revisá el pedido desde Pedidos.')
+    const { matches, destino } = interpretar(
+      query,
+      rows.map((o) => ({
+        id: o.id,
+        mesa: o.mesa,
+        estado: o.estado,
+        nombre: customerName({ ...o, customers: o.customers?.restaurant_id === local ? o.customers : null }),
+      })),
+    )
+    check(matches.length === 1, 'Hay varios pedidos. Decime la mesa y el nombre o elegí en Pedidos.')
+    const o = matches[0]
+    const patch = transicion(o.estado, destino, new Date().toISOString())
+    const changed = await read(
+      db
+        .from('orders')
+        .update(patch)
+        .eq('restaurant_id', local)
+        .eq('id', o.id)
+        .eq('estado', o.estado)
+        .select('id'),
+    )
+    check(changed.length === 1, 'El pedido cambió. Revisá Pedidos.', 409)
+    return json({
+      message: [o.nombre, o.mesa ? 'Mesa ' + o.mesa : '', etiquetas[destino]].filter(Boolean).join(' · '),
+    })
+  }
+  if (action === 'voicePending') {
+    check(rights.cash, 'Necesitás permiso de caja.', 403)
+    let q
+    try {
+      q = cashQuery(trim(b.query, 240))
+    } catch (e) {
+      throw new SalonError(e.message)
+    }
+    check(q && (q.name || q.mesa), 'Indicá una mesa o un cliente.')
+    const rows = await read(
+      db
+        .from('orders')
+        .select(
+          'id,total,estado,mesa,customer_nombre,nombre_cuenta,metodo_pago,fecha_pago,customers(nombre,restaurant_id),order_items(nombre_item_snapshot,cantidad)',
+        )
+        .eq('restaurant_id', local)
+        .eq('estado', 'ENTREGADO')
+        .order('created_at', { ascending: false }),
+    )
+    return json({ choices: pending(rows, q, local), method: q.method })
+  }
+  if (action === 'chart') {
+    check(canReport(u), 'Sin permiso para ver reportes.', 403)
+    let range
+    try {
+      range = chartRange(b.chart)
+    } catch (e) {
+      throw new SalonError(e.message)
+    }
+    return json(await sales(db, local, range[0], range[1], false, { chart: b.chart }))
+  }
   if (action === 'voiceMenu') {
     check(rights.order, 'Sin permiso para pedidos.', 403)
     return json(await voiceMenu(db, local))
@@ -521,6 +637,7 @@ async function team(db, b, session) {
         limit,
         name: trim(b.name, 90),
         method: trim(b.method, 30),
+        details: b.details === true,
       }),
     )
   }
