@@ -1,4 +1,6 @@
 'use client'
+import MesasQR from '@/components/MesasQR'
+import {canManage} from '@/lib/salon.mjs'
 
 import { useEffect, useState, useRef } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
@@ -609,11 +611,14 @@ export default function MenuDigitalPage() {
           </div>
 
           <Tabs defaultValue="qr" className="space-y-6">
-            <TabsList className="grid w-full grid-cols-4">
+            <TabsList className="flex h-auto flex-wrap w-full justify-start gap-1">
               <TabsTrigger value="qr" className="flex items-center">
                 <QrCode className="h-4 w-4 mr-2" />
                 QR y Link
               </TabsTrigger>
+              {canManage(user)&&<TabsTrigger value="mesas" className="flex items-center">
+                <QrCode className="h-4 w-4 mr-2"/>QR por mesa
+              </TabsTrigger>}
               <TabsTrigger value="promociones" className="flex items-center">
                 <Gift className="h-4 w-4 mr-2" />
                 Promociones
@@ -628,6 +633,7 @@ export default function MenuDigitalPage() {
               </TabsTrigger>
             </TabsList>
 
+            <TabsContent value="mesas"><MesasQR/></TabsContent>
             {/* Tab QR y Link */}
             <TabsContent value="qr">
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

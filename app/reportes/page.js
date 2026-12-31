@@ -1,4 +1,7 @@
 'use client'
+import {ReporteVoz} from '@/components/ConsultaVoz'
+import {interval,localDay,move,display} from '@/lib/voz.mjs'
+import {canReport} from '@/lib/salon.mjs'
 
 import { useEffect, useState } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
@@ -39,12 +42,8 @@ export default function ReportesPage() {
   }, [user, authLoading, router])
 
   useEffect(() => {
-    const today = new Date()
-    const weekAgo = new Date()
-    weekAgo.setDate(weekAgo.getDate() - 30)
-
-    setDateTo(today.toISOString().split('T')[0])
-    setDateFrom(weekAgo.toISOString().split('T')[0])
+    setDateTo(localDay())
+    setDateFrom(move(localDay(),-30))
   }, [])
 
   const generateAllReports = async () => {
@@ -73,10 +72,7 @@ export default function ReportesPage() {
 
   const generateVentasReport = async () => {
     try {
-      // Crear fechas sin conversión de zona horaria
-      // Agregar T00:00:00 para evitar problemas de timezone
-      const fromDate = `${dateFrom}T00:00:00`
-      const toDate = `${dateTo}T23:59:59`
+      const [fromDate,toDate] = interval(dateFrom,dateTo)
 
       const { data: orders, error } = await supabase
         .from('orders')
@@ -84,7 +80,7 @@ export default function ReportesPage() {
         .eq('restaurant_id', restaurant.id)
         .eq('estado', 'PAGADO')
         .gte('fecha_pago', fromDate)
-        .lte('fecha_pago', toDate)
+        .lt('fecha_pago', toDate)
 
       if (error) throw error
 
@@ -150,9 +146,7 @@ export default function ReportesPage() {
 
   const generateProductosRentables = async () => {
     try {
-      // Usar formato de fecha sin conversión de zona horaria
-      const fromDate = `${dateFrom}T00:00:00`
-      const toDate = `${dateTo}T23:59:59`
+      const [fromDate,toDate] = interval(dateFrom,dateTo)
 
       // Obtener productos del menú con costos
       const { data: menuItems, error: menuError } = await supabase
@@ -170,7 +164,7 @@ export default function ReportesPage() {
         .eq('restaurant_id', restaurant.id)
         .eq('estado', 'PAGADO')
         .gte('fecha_pago', fromDate)
-        .lte('fecha_pago', toDate)
+        .lt('fecha_pago', toDate)
 
       if (ordersError) throw ordersError
 
@@ -213,18 +207,14 @@ export default function ReportesPage() {
 
   const generateConsumoInsumos = async () => {
     try {
-      const from = new Date(dateFrom)
-      from.setHours(0, 0, 0, 0)
-      const to = new Date(dateTo)
-      to.setHours(23, 59, 59, 999)
-
+      const [from,to]=interval(dateFrom,dateTo)
       const { data: movimientos, error } = await supabase
         .from('stock_movimientos')
         .select('*, stock_items!inner(nombre, restaurant_id)')
         .eq('stock_items.restaurant_id', restaurant.id)
         .eq('tipo', 'egreso')
-        .gte('created_at', from.toISOString())
-        .lte('created_at', to.toISOString())
+        .gte('created_at', from)
+        .lt('created_at', to)
 
       if (error) throw error
 
@@ -269,9 +259,7 @@ export default function ReportesPage() {
   // Nuevo reporte: Productos vendidos con fechas y cantidades
   const generateProductosVendidos = async () => {
     try {
-      // Usar formato de fecha sin conversión de zona horaria
-      const fromDate = `${dateFrom}T00:00:00`
-      const toDate = `${dateTo}T23:59:59`
+      const [fromDate,toDate] = interval(dateFrom,dateTo)
 
       // Obtener todos los pedidos pagados en el rango
       const { data: orders, error } = await supabase
@@ -280,7 +268,7 @@ export default function ReportesPage() {
         .eq('restaurant_id', restaurant.id)
         .eq('estado', 'PAGADO')
         .gte('fecha_pago', fromDate)
-        .lte('fecha_pago', toDate)
+        .lt('fecha_pago', toDate)
         .order('fecha_pago', { ascending: false })
 
       if (error) throw error
@@ -290,7 +278,7 @@ export default function ReportesPage() {
       const productoTotal = {}
 
       orders?.forEach(order => {
-        const fecha = new Date(order.fecha_pago).toLocaleDateString('es-ES')
+        const fecha = display(localDay(new Date(order.fecha_pago)))
 
         order.order_items?.forEach(item => {
           const nombre = (item.nombre_item_snapshot || 'Producto').replace('🆕 ', '')
@@ -381,11 +369,13 @@ export default function ReportesPage() {
     <div className="flex min-h-screen bg-gray-50">
       <Sidebar />
       <div className="flex-1 overflow-auto">
-        <div className="container mx-auto px-4 py-6">
-          <div className="mb-6">
+        <div className="container mx-auto px-4 py-6 lg:pl-9">
+          <div className="mb-6 pr-12 lg:pr-0">
             <h1 className="text-3xl font-bold text-gray-800">Reportes y Análisis</h1>
             <p className="text-gray-600">Análisis de ventas, costos, rentabilidad y consumo</p>
           </div>
+
+        {restaurant?.id && canReport(user) && <ReporteVoz local={restaurant.id}/>}
 
           <Card className="mb-6">
             <CardHeader>
@@ -416,7 +406,7 @@ export default function ReportesPage() {
           </Card>
 
           <Tabs defaultValue="ventas" className="space-y-4">
-            <TabsList className="grid w-full grid-cols-6">
+            <TabsList className="grid h-auto w-full grid-cols-2 gap-1 sm:grid-cols-3 xl:grid-cols-6 [&>button]:min-h-10 [&>button]:whitespace-normal [&>button]:px-1">
               <TabsTrigger value="ventas">Ventas</TabsTrigger>
               <TabsTrigger value="productos">Productos Vendidos</TabsTrigger>
               <TabsTrigger value="costos">Costos</TabsTrigger>

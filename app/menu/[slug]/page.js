@@ -4,7 +4,7 @@ import { useEffect, useState } from 'react'
 import { useParams, useRouter } from 'next/navigation'
 import { supabase } from '@/lib/supabase'
 import { Button } from '@/components/ui/button'
-import { FileText, ShoppingCart, Store, ArrowRight, Loader2 } from 'lucide-react'
+import { Mic, FileText, ShoppingCart, Store, ArrowRight, Loader2 } from 'lucide-react'
 
 export default function MenuLandingPage() {
   const params = useParams()
@@ -119,11 +119,11 @@ export default function MenuLandingPage() {
       return
     }
 
-    router.push(`/delivery/${slug}`)
+    router.push(`/delivery/${slug}${window.location.search}`)
   }
 
   const handleInteractiveMenu = () => {
-    router.push(`/delivery/${slug}`)
+    router.push(`/delivery/${slug}${window.location.search}`)
   }
 
   if (loading) {
@@ -223,6 +223,7 @@ export default function MenuLandingPage() {
         </button>
       </div>
 
+      <button className="mt-4 rounded-full bg-white px-5 py-3 shadow text-sm font-semibold flex items-center gap-2" style={{color:colors.secondary}} onClick={()=>router.push('/delivery/'+encodeURIComponent(slug)+window.location.search+'#consultar')}><Mic size={18}/>Consultar la carta por voz</button>
       {/* Footer */}
       <div className="mt-12 text-center">
         <p className="text-white/60 text-xs">

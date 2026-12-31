@@ -1,4 +1,5 @@
 'use client'
+import {AvisosSalon} from '@/components/AtencionMesa'
 
 import { useEffect, useState, useRef } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
@@ -56,9 +57,11 @@ export default function PedidosPage() {
     entregados: []
   })
   const [editingOrder, setEditingOrder] = useState(null)
-  const [previousOrderCount, setPreviousOrderCount] = useState(0)
+  const previousOrders = useRef(null)
+  const orderVersion = useRef(0)
+  const soundRef = useRef(true)
   const [soundEnabled, setSoundEnabled] = useState(true)
-  const audioRef = useRef(null)
+  soundRef.current = soundEnabled
 
   // Estados para Cuentas Separadas
   const [cuentasSeparadas, setCuentasSeparadas] = useState(false)
@@ -115,7 +118,7 @@ export default function PedidosPage() {
 
   // Reproducir sonido cuando hay nuevo pedido - SONIDO MÁS LARGO
   const playNotificationSound = () => {
-    if (!soundEnabled) return
+    if (!soundRef.current) return
 
     try {
       // Crear un sonido más largo de notificación usando Web Audio API
@@ -146,6 +149,7 @@ export default function PedidosPage() {
       playTone(800, 1.05, 0.3)
       playTone(1000, 1.4, 0.3)
       playTone(1200, 1.75, 0.5)
+      setTimeout(()=>audioContext.close().catch(()=>{}),2600)
 
     } catch (error) {
       console.log('Audio not supported:', error)
@@ -238,16 +242,18 @@ export default function PedidosPage() {
   }
 
   const loadOrders = async () => {
+    const rev=++orderVersion.current
     const twoDaysAgo = new Date()
     twoDaysAgo.setDate(twoDaysAgo.getDate() - 2)
 
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('orders')
       .select('*, order_items(*), customers(nombre, ruc, telefono)')
       .eq('restaurant_id', restaurant.id)
       .gte('created_at', twoDaysAgo.toISOString())
       .order('created_at', { ascending: false })
 
+    if (error || orderVersion.current!==rev) return
     // Los pedidos PENDIENTE son exclusivamente para Cobros → Pendientes.
     // En Pedidos solo se muestran los que aún se preparan y los entregados.
     const categorized = {
@@ -266,12 +272,11 @@ export default function PedidosPage() {
     }
 
     // Detectar si hay nuevos pedidos
-    const currentPrepCount = categorized.enProceso.length
-    if (previousOrderCount > 0 && currentPrepCount > previousOrderCount) {
+    if(previousOrders.current && categorized.enProceso.some(order => !previousOrders.current.has(order.id))) {
       playNotificationSound()
       toast.info('🔔 ¡Nuevo pedido recibido!')
     }
-    setPreviousOrderCount(currentPrepCount)
+    previousOrders.current = new Set(categorized.enProceso.map(o=>o.id))
 
     setOrders(categorized)
   }
@@ -1067,6 +1072,7 @@ export default function PedidosPage() {
           </div>
         </div>
 
+        <AvisosSalon local={restaurant?.id} sound={soundEnabled} charge={setPaymentOrderId} refresh={loadOrders}/>
         <div className="grid grid-cols-1 gap-6 items-start md:grid-cols-2">
           <section className="min-w-0">
             <div className="mb-2 flex items-center justify-between border-b pb-1.5">

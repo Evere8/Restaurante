@@ -1,4 +1,7 @@
 'use client'
+import {ReporteVoz} from '@/components/ConsultaVoz'
+import {interval,localDay,move} from '@/lib/voz.mjs'
+import {canReport} from '@/lib/salon.mjs'
 
 import { useEffect, useState } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
@@ -59,15 +62,15 @@ export default function DashboardPage() {
   }
 
   const loadKPIs = async () => {
-    const today = new Date()
-    today.setHours(0, 0, 0, 0)
+    const [today,tomorrow] = interval(localDay(),localDay())
 
     // Ventas y pedidos de hoy
     const { data: ordersToday } = await supabase
       .from('orders')
-      .select('total, created_at')
+      .select('total, fecha_pago')
       .eq('restaurant_id', restaurant.id)
-      .gte('created_at', today.toISOString())
+      .gte('fecha_pago', today)
+      .lt('fecha_pago', tomorrow)
       .eq('estado', 'PAGADO')
 
     const ventasHoy = ordersToday?.reduce((sum, o) => sum + parseFloat(o.total || 0), 0) || 0
@@ -79,7 +82,7 @@ export default function DashboardPage() {
       .from('customers')
       .select('*', { count: 'exact', head: true })
       .eq('restaurant_id', restaurant.id)
-      .gte('created_at', today.toISOString())
+      .gte('created_at', today)
 
     // Pedidos activos
     const { count: pedidosActivos } = await supabase
@@ -106,26 +109,18 @@ export default function DashboardPage() {
   }
 
   const loadSalesChart = async () => {
-    const days = []
-    for (let i = 6; i >= 0; i--) {
-      const date = new Date()
-      date.setDate(date.getDate() - i)
-      date.setHours(0, 0, 0, 0)
-      days.push(date)
-    }
-
+    const days = Array.from({length:7},(_,i)=>move(localDay(),i-6))
     const chartData = await Promise.all(
-      days.map(async (date) => {
-        const nextDay = new Date(date)
-        nextDay.setDate(nextDay.getDate() + 1)
-
+      days.map(async (d) => {
+        const [start,end]=interval(d,d)
+        const date=new Date(d+'T12:00:00Z')
         const { data: orders } = await supabase
           .from('orders')
           .select('total')
           .eq('restaurant_id', restaurant.id)
           .eq('estado', 'PAGADO')
-          .gte('created_at', date.toISOString())
-          .lt('created_at', nextDay.toISOString())
+          .gte('fecha_pago', start)
+          .lt('fecha_pago', end)
 
         const total = orders?.reduce((sum, o) => sum + parseFloat(o.total || 0), 0) || 0
         
@@ -236,11 +231,13 @@ export default function DashboardPage() {
     <div className="flex min-h-screen bg-gray-50">
       <Sidebar />
       <div className="flex-1 overflow-auto">
-        <div className="container mx-auto px-4 py-6">
+        <div className="container mx-auto px-4 py-6 lg:pl-9">
         <div className="mb-6">
           <h1 className="text-3xl font-bold text-gray-800">Dashboard</h1>
           <p className="text-gray-600">Resumen general del restaurante</p>
         </div>
+
+        {restaurant?.id && canReport(user) && <ReporteVoz local={restaurant.id}/>}
 
         {/* KPIs */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4 mb-6">

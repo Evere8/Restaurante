@@ -1,4 +1,7 @@
 'use client'
+import {MenuVoz} from '@/components/ConsultaVoz'
+import {AtencionMesa,Redes} from '@/components/AtencionMesa'
+import {salon,uuid} from '@/lib/salon.mjs'
 
 import { useEffect, useState, useRef } from 'react'
 import { useParams } from 'next/navigation'
@@ -50,7 +53,6 @@ export default function MenuPublicoPage() {
   const [cartOpen, setCartOpen] = useState(false)
   const [checkoutOpen, setCheckoutOpen] = useState(false)
   const [whatsappModal, setWhatsappModal] = useState(false)
-  const [confirmModal, setConfirmModal] = useState(false)
   const [addedModal, setAddedModal] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false) // Prevenir doble envío
 
@@ -74,92 +76,54 @@ export default function MenuPublicoPage() {
     text: '#1f2937'
   }
 
-  const colors = config?.colores || defaultColors
+  const colors = typeof config?.colores==='object'&&config.colores ? {...defaultColors,...config.colores} : defaultColors
 
-  // Cargar pedido activo desde localStorage y verificar que aún existe
-  useEffect(() => {
-    const checkSavedOrder = async () => {
-      // Primero verificar si hay múltiples pedidos (cuentas separadas)
-      const savedOrders = localStorage.getItem(`activeOrders_${slug}`)
-
-      if (savedOrders) {
-        const orders = JSON.parse(savedOrders)
-        const orderIds = orders.map(o => o.id)
-
-        // Verificar que los pedidos aún existen
-        const { data: updatedOrders, error } = await supabase
-          .from('orders')
-          .select('*, order_items(*)')
-          .in('id', orderIds)
-
-        if (error || !updatedOrders || updatedOrders.length === 0) {
-          console.log('Pedidos guardados ya no existen, limpiando...')
-          localStorage.removeItem(`activeOrder_${slug}`)
-          localStorage.removeItem(`activeOrders_${slug}`)
-          setActiveOrder(null)
-          setActiveOrders([])
-          setShowOrderStatus(false)
-          return
-        }
-
-        // Si todos están pagados, limpiar
-        if (updatedOrders.every(o => o.estado === 'PAGADO')) {
-          localStorage.removeItem(`activeOrder_${slug}`)
-          localStorage.removeItem(`activeOrders_${slug}`)
-          setActiveOrder(null)
-          setActiveOrders([])
-          setShowOrderStatus(false)
-          return
-        }
-
-        // Los pedidos existen y están activos
-        setActiveOrders(updatedOrders)
-        setActiveOrder(updatedOrders[0])
-        setShowOrderStatus(true)
-        setCheckoutForm(prev => ({ ...prev, mesa: updatedOrders[0].mesa || '' }))
-        return
-      }
-
-      // Modo normal - un solo pedido
-      const savedOrder = localStorage.getItem(`activeOrder_${slug}`)
-      if (savedOrder) {
-        const order = JSON.parse(savedOrder)
-
-        // Verificar que el pedido aún existe en la base de datos
-        const { data, error } = await supabase
-          .from('orders')
-          .select('*, order_items(*)')
-          .eq('id', order.id)
-          .single()
-
-        if (error || !data) {
-          // El pedido fue eliminado, limpiar localStorage
-          console.log('Pedido guardado ya no existe, limpiando...')
-          localStorage.removeItem(`activeOrder_${slug}`)
-          setActiveOrder(null)
-          setShowOrderStatus(false)
-          return
-        }
-
-        // Si el pedido está PAGADO, también limpiar
-        if (data.estado === 'PAGADO') {
-          localStorage.removeItem(`activeOrder_${slug}`)
-          setActiveOrder(null)
-          setShowOrderStatus(false)
-          return
-        }
-
-        // El pedido existe y está activo
-        setActiveOrder(data)
-        setShowOrderStatus(true)
-        setCheckoutForm(prev => ({ ...prev, mesa: data.mesa || '' }))
+  const [table,setTable] = useState({mesa:'',token:null,links:{}})
+  const [visit,setVisit] = useState('')
+  const [paid,setPaid]=useState(false)
+  const [syncError,setSyncError]=useState('')
+  const [restoring,setRestoring]=useState(false)
+  const posting=useRef(false)
+  const pending=useRef(null)
+  const trackingVersion=useRef(0)
+  const slot=(id,t)=>'salon:'+id+':'+(t||'carta')
+  const applyOrders=(rows,preferred=0)=>{
+    const unpaid=rows.filter(o=>o.estado!=='PAGADO')
+    const index=Math.max(0,Math.min(preferred,unpaid.length-1))
+    setActiveOrders(unpaid);setActiveOrderTab(index);setActiveOrder(unpaid[index]||null)
+    if(!unpaid.length){
+      setPaid(rows.length>0);setShowOrderStatus(false);window.scrollTo(0,0);setCart([]);setCheckoutOpen(false);setTimerStartTime(null)
+      setCheckoutForm({mesa:table.mesa,tipo:'LOCAL',nombre_cliente:''})
+      setVisit('')
+      localStorage.removeItem(slot(restaurant.id,table.token))
+    }
+  }
+  const accepted=(id,state)=>{
+    const mark=o=>o?.id===id?{...o,solicitud:state}:o
+    setActiveOrder(mark);setActiveOrders(list=>list.map(mark))
+  }
+  useEffect(()=>{
+    if(!visit||!restaurant||isSubmitting)return
+    const version=++trackingVersion.current
+    let timer
+    const controller=new AbortController()
+    async function load(){
+      try{
+        const rows=await salon('track',{local:restaurant.id,visit},controller.signal)
+        if(controller.signal.aborted||trackingVersion.current!==version)return
+        setSyncError('')
+        applyOrders(rows,activeOrderTab)
+        if((restoring||!activeOrder)&&rows.some(o=>o.estado!=='PAGADO')){setShowOrderStatus(true);setCheckoutOpen(false);setCartOpen(false);setCart([])}
+        setRestoring(false)
+      }catch(e){
+        if(!controller.signal.aborted){setRestoring(false);setSyncError('Reconectando al pedido. '+e.message)}
+      }finally{
+        if(!controller.signal.aborted)timer=setTimeout(load,4000)
       }
     }
-
-    if (slug) {
-      checkSavedOrder()
-    }
-  }, [slug])
+    load()
+    return()=>{controller.abort();clearTimeout(timer)}
+  },[visit,restaurant?.id,activeOrderTab,isSubmitting,restoring])
 
   // Timer para el pedido
   useEffect(() => {
@@ -179,95 +143,6 @@ export default function MenuPublicoPage() {
       if (timerRef.current) clearInterval(timerRef.current)
     }
   }, [activeOrder, timerStartTime])
-
-  // Polling para actualizar estado del pedido (incluyendo cuentas separadas)
-  useEffect(() => {
-    if (!activeOrder) return
-
-    const pollOrders = async () => {
-      // Verificar si hay múltiples pedidos (cuentas separadas)
-      const savedOrders = localStorage.getItem(`activeOrders_${slug}`)
-
-      if (savedOrders) {
-        // Modo cuentas separadas - actualizar todos los pedidos
-        const ordersData = JSON.parse(savedOrders)
-        const orderIds = ordersData.map(o => o.id)
-
-        const { data: updatedOrders, error } = await supabase
-          .from('orders')
-          .select('*, order_items(*)')
-          .in('id', orderIds)
-
-        if (error || !updatedOrders || updatedOrders.length === 0) {
-          console.log('Pedidos eliminados o no encontrados, limpiando estado...')
-          localStorage.removeItem(`activeOrder_${slug}`)
-          localStorage.removeItem(`activeOrders_${slug}`)
-          setActiveOrder(null)
-          setActiveOrders([])
-          setShowOrderStatus(false)
-          setCart([])
-          toast.info('Los pedidos ya no están disponibles')
-          return
-        }
-
-        // Actualizar localStorage y estado
-        localStorage.setItem(`activeOrders_${slug}`, JSON.stringify(updatedOrders))
-        setActiveOrders(updatedOrders)
-
-        // Actualizar el pedido activo si es uno de los del grupo
-        const currentActiveIndex = activeOrderTab < updatedOrders.length ? activeOrderTab : 0
-        setActiveOrder(updatedOrders[currentActiveIndex])
-        localStorage.setItem(`activeOrder_${slug}`, JSON.stringify(updatedOrders[currentActiveIndex]))
-
-        // Si todos están pagados, limpiar
-        if (updatedOrders.every(o => o.estado === 'PAGADO')) {
-          localStorage.removeItem(`activeOrder_${slug}`)
-          localStorage.removeItem(`activeOrders_${slug}`)
-          setActiveOrder(null)
-          setActiveOrders([])
-          setShowOrderStatus(false)
-          setCart([])
-          toast.success('¡Gracias por tu compra!')
-        }
-      } else {
-        // Modo normal - un solo pedido
-        const { data, error } = await supabase
-          .from('orders')
-          .select('*, order_items(*)')
-          .eq('id', activeOrder.id)
-          .single()
-
-        // Si el pedido fue eliminado o no existe
-        if (error || !data) {
-          console.log('Pedido eliminado o no encontrado, limpiando estado...')
-          localStorage.removeItem(`activeOrder_${slug}`)
-          setActiveOrder(null)
-          setShowOrderStatus(false)
-          setCart([])
-          toast.info('El pedido ya no está disponible')
-          return
-        }
-
-        setActiveOrder(data)
-        localStorage.setItem(`activeOrder_${slug}`, JSON.stringify(data))
-
-        // Si está pagado, limpiar
-        if (data.estado === 'PAGADO') {
-          localStorage.removeItem(`activeOrder_${slug}`)
-          setActiveOrder(null)
-          setShowOrderStatus(false)
-          setCart([])
-          toast.success('¡Gracias por tu compra!')
-        }
-      }
-    }
-
-    // Primera carga inmediata
-    pollOrders()
-
-    const interval = setInterval(pollOrders, 3000) // Cada 3 segundos para mejor respuesta
-    return () => clearInterval(interval)
-  }, [activeOrder?.id, slug, activeOrderTab])
 
   useEffect(() => {
     if (slug) {
@@ -307,7 +182,13 @@ export default function MenuPublicoPage() {
         return
       }
 
+      const token=new URLSearchParams(window.location.search).get('t')
+      const info=await salon('init',{local:activeRest.id,token})
       setRestaurant(activeRest)
+      setTable({...info,token})
+      setCheckoutForm(f=>({...f,mesa:info.mesa}))
+      const saved=localStorage.getItem(slot(activeRest.id,token))
+      if(uuid(saved)){setRestoring(true);setVisit(saved)}
 
       try {
         const { data: configData } = await supabase
@@ -363,7 +244,7 @@ export default function MenuPublicoPage() {
       }
 
       // Agregar info de categoría manualmente
-      const productsWithCat = (prods || []).map(p => {
+      const productsWithCat = (prods || []).filter(p => Number(p.precio_base) >= 0).map(p => {
         const category = cats?.find(c => c.id === p.category_id)
         const subcategory = p.subcategory_id ? subCategories.find(sc => sc.id === p.subcategory_id) : null
         return {
@@ -375,11 +256,12 @@ export default function MenuPublicoPage() {
       })
 
       setProducts(productsWithCat)
+      if(window.location.hash==='#consultar')setTimeout(()=>{document.getElementById('consultar')?.scrollIntoView()},150)
       setLoading(false)
 
     } catch (err) {
       console.error('Error cargando restaurante:', err)
-      setError('Error al cargar el menú')
+      setError(err.message||'Error al cargar el menú')
       setLoading(false)
     }
   }
@@ -712,206 +594,36 @@ export default function MenuPublicoPage() {
   const grandTotal = activeOrderTotal + (cuentasSeparadas ? calculateTotalGeneral() : cartTotal)
 
   const handleCheckout = async () => {
-    if (!checkoutForm.mesa && !activeOrder) {
-      toast.error('Por favor ingresa el número de mesa')
-      return
+    if (posting.current) return
+    if(syncError)return toast.error('Esperá a que se recupere la conexión de tu pedido.')
+    const mesa=activeOrder?.mesa||table.mesa||checkoutForm.mesa.trim()
+    if(!mesa)return toast.error('Ingresá tu mesa.')
+    if(activeOrder&&(activeOrder.estado!=='ENTREGADO'||activeOrder.solicitud||cuentasSeparadas)){
+       setCheckoutOpen(false);setShowOrderStatus(true)
+       return toast.error('Verificá tu pedido abierto antes de agregar productos.')
     }
-
-    // Prevenir doble envío
-    if (isSubmitting) {
-      console.log('Ya se está enviando el pedido...')
-      return
-    }
-    setIsSubmitting(true)
-
+    const list=cuentasSeparadas?cuentas.filter(c=>c.productos.length):[{productos:cart}]
+    if(!list.length||!list[0].productos.length)return toast.error('Agregá productos al carrito.')
+    const accounts=list.map(c=>({nombre:c.nombre,total:calculateCuentaTotal(c),items:c.productos.map(({id,cantidad,comentario})=>({id,cantidad,comentario}))}))
+    const body={local:restaurant.id,token:table.token,mesa,order:activeOrder?.id,name:checkoutForm.nombre_cliente,takeout:checkoutForm.tipo==='LLEVAR',accounts}
+    const serialized=JSON.stringify(body)
+    const visitKey=visit||pending.current?.visit||crypto.randomUUID()
+    const attempt=pending.current?.serialized===serialized?pending.current:{serialized,visit:visitKey,key:crypto.randomUUID()}
+    pending.current=attempt
+    posting.current=true;setIsSubmitting(true);trackingVersion.current++
     try {
-      // Si hay un pedido activo y está ENTREGADO, agregar más items (modo normal, sin cuentas separadas)
-      if (activeOrder && activeOrder.estado === 'ENTREGADO' && !cuentasSeparadas) {
-        // Agregar nuevos items al pedido existente - marcados como nuevos con emoji
-        const newItems = cart.map(item => ({
-          order_id: activeOrder.id,
-          menu_item_id: item.isPromotion ? null : item.id,
-          cantidad: item.cantidad,
-          precio_unitario: item.precio,
-          total_item: item.precio * item.cantidad,
-          nombre_item_snapshot: `🆕 ${item.comentario ? `${item.nombre} (${item.comentario})` : item.nombre}`
-        }))
-
-        const { error: itemsError } = await supabase
-          .from('order_items')
-          .insert(newItems)
-
-        if (itemsError) {
-          console.error('Error insertando items:', itemsError)
-          throw itemsError
-        }
-
-        // Actualizar total del pedido y cambiar estado a PENDIENTE
-        const newTotal = activeOrderTotal + cartTotal
-
-        const { error: updateError } = await supabase
-          .from('orders')
-          .update({
-            estado: 'PENDIENTE',
-            subtotal: newTotal,
-            total: newTotal
-          })
-          .eq('id', activeOrder.id)
-
-        if (updateError) {
-          console.error('Error actualizando pedido:', updateError)
-          throw updateError
-        }
-
-        // Recargar pedido
-        const { data: updatedOrder } = await supabase
-          .from('orders')
-          .select('*, order_items(*)')
-          .eq('id', activeOrder.id)
-          .single()
-
-        setActiveOrder(updatedOrder)
-        setTimerStartTime(Date.now()) // Reiniciar el timer cuando se agregan nuevos items
-        localStorage.setItem(`activeOrder_${slug}`, JSON.stringify(updatedOrder))
-        setCart([])
-        setCheckoutOpen(false)
-        toast.success('¡Productos agregados a tu pedido!')
-        return
-      }
-
-      // MODO CUENTAS SEPARADAS: Crear un pedido por cada cuenta
-      if (cuentasSeparadas && cuentas.length > 0) {
-        const tieneCuentasConProductos = cuentas.some(c => c.productos.length > 0)
-        if (!tieneCuentasConProductos) {
-          toast.error('Todas las cuentas están vacías')
-          return
-        }
-
-        const pedidosCreados = []
-
-        for (const cuenta of cuentas) {
-          if (cuenta.productos.length === 0) continue
-
-          const cuentaTotal = calculateCuentaTotal(cuenta)
-
-          // Crear pedido con nombre_cuenta y grupo_mesa_id
-          const { data: order, error: orderError } = await supabase
-            .from('orders')
-            .insert({
-              restaurant_id: restaurant.id,
-              tipo: checkoutForm.tipo === 'LOCAL' ? 'SALA' : 'PARA_LLEVAR',
-              mesa: checkoutForm.mesa,
-              estado: 'PENDIENTE',
-              origen: 'DIGITAL',
-              nota_cliente: `Cuenta de: ${cuenta.nombre}${checkoutForm.nombre_cliente ? ` - ${checkoutForm.nombre_cliente}` : ''}`,
-              subtotal: cuentaTotal,
-              total: cuentaTotal,
-              nombre_cuenta: cuenta.nombre,
-              grupo_mesa_id: grupoMesaId
-            })
-            .select()
-            .single()
-
-          if (orderError) throw orderError
-
-          const orderItems = cuenta.productos.map(item => ({
-            order_id: order.id,
-            menu_item_id: item.isPromotion ? null : item.id,
-            cantidad: item.cantidad,
-            precio_unitario: item.precio,
-            total_item: item.precio * item.cantidad,
-            nombre_item_snapshot: item.comentario ? `${item.nombre} (${item.comentario})` : item.nombre
-          }))
-
-          const { error: itemsError } = await supabase
-            .from('order_items')
-            .insert(orderItems)
-
-          if (itemsError) throw itemsError
-
-          // Cargar pedido completo
-          const { data: fullOrder } = await supabase
-            .from('orders')
-            .select('*, order_items(*)')
-            .eq('id', order.id)
-            .single()
-
-          pedidosCreados.push(fullOrder)
-        }
-
-        // Guardar todos los pedidos para seguimiento
-        setActiveOrders(pedidosCreados)
-        setActiveOrder(pedidosCreados[0]) // El primero como principal
-        localStorage.setItem(`activeOrders_${slug}`, JSON.stringify(pedidosCreados))
-        localStorage.setItem(`activeOrder_${slug}`, JSON.stringify(pedidosCreados[0]))
-
-        // Limpiar
-        setCuentasSeparadas(false)
-        setCuentas([])
-        setCuentaActiva(0)
-        setGrupoMesaId(null)
-        setCart([])
-        setCheckoutOpen(false)
-        setConfirmModal(true)
-        setShowOrderStatus(true)
-
-        toast.success(`¡${pedidosCreados.length} pedidos creados!`)
-        return
-      }
-
-      // MODO NORMAL: Crear un solo pedido
-      const { data: order, error: orderError } = await supabase
-        .from('orders')
-        .insert({
-          restaurant_id: restaurant.id,
-          tipo: checkoutForm.tipo === 'LOCAL' ? 'SALA' : 'PARA_LLEVAR',
-          mesa: checkoutForm.mesa,
-          estado: 'PENDIENTE',
-          origen: 'DIGITAL',
-          nota_cliente: checkoutForm.nombre_cliente ? `Cliente: ${checkoutForm.nombre_cliente}` : null,
-          subtotal: cartTotal,
-          total: cartTotal
-        })
-        .select()
-        .single()
-
-      if (orderError) throw orderError
-
-      const orderItems = cart.map(item => ({
-        order_id: order.id,
-        menu_item_id: item.isPromotion ? null : item.id,
-        cantidad: item.cantidad,
-        precio_unitario: item.precio,
-        total_item: item.precio * item.cantidad,
-        nombre_item_snapshot: item.comentario ? `${item.nombre} (${item.comentario})` : item.nombre
-      }))
-
-      const { error: itemsError } = await supabase
-        .from('order_items')
-        .insert(orderItems)
-
-      if (itemsError) throw itemsError
-
-      // Guardar pedido activo
-      const { data: fullOrder } = await supabase
-        .from('orders')
-        .select('*, order_items(*)')
-        .eq('id', order.id)
-        .single()
-
-      setActiveOrder(fullOrder)
-      localStorage.setItem(`activeOrder_${slug}`, JSON.stringify(fullOrder))
-      setCart([])
-      setCheckoutOpen(false)
-      setConfirmModal(true)
-      setShowOrderStatus(true)
-
-    } catch (err) {
-      console.error('Error creando pedido:', err)
-      toast.error('Error al enviar el pedido: ' + (err.message || 'Intenta de nuevo'))
-    } finally {
-      setIsSubmitting(false)
-    }
+      localStorage.setItem(slot(restaurant.id,table.token),visitKey)
+      const orders=await salon('order',{...body,visit:visitKey,key:attempt.key})
+      setVisit(visitKey);applyOrders(orders,activeOrderTab)
+      setCuentasSeparadas(false);setCuentas([]);setCuentaActiva(0);setGrupoMesaId(null)
+      setCart([]);setCheckoutOpen(false);setCartOpen(false);setShowOrderStatus(true);setPaid(false)
+      setTimerStartTime(Date.now());setSyncError('');pending.current=null
+      toast.success('¡Pedido enviado! Podés seguirlo desde acá.')
+    }catch(err){
+      if(!visit&&err.status>=400&&err.status<500)localStorage.removeItem(slot(restaurant.id,table.token))
+      if(!visit&&(!err.status||err.status>=500)){setRestoring(true);setVisit(visitKey)}
+      toast.error(err.message||'No se pudo enviar. Intentá de nuevo.')
+    }finally{posting.current=false;setIsSubmitting(false)}
   }
 
   const handleWhatsappSubmit = async () => {
@@ -964,7 +676,7 @@ export default function MenuPublicoPage() {
     return statusMap[estado] || statusMap.PENDIENTE
   }
 
-  if (loading) {
+  if (loading||restoring) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-100">
         <div className="text-center">
@@ -1029,7 +741,7 @@ export default function MenuPublicoPage() {
             <h1 className="text-xl font-bold">
               {ordersToShow.length > 1 ? 'Tus Pedidos' : 'Tu Pedido'}
             </h1>
-            {/* Solo mostrar cronómetro si NO está entregado */}
+            {/* Tiempo del pedido */}
             {currentOrder.estado !== 'ENTREGADO' && (
               <div className="flex items-center bg-white/20 px-3 py-1 rounded-full">
                 <Timer className="h-4 w-4 mr-2" />
@@ -1051,7 +763,7 @@ export default function MenuPublicoPage() {
               {ordersToShow.map((order, index) => (
                 <button
                   key={order.id}
-                  onClick={() => setActiveOrderTab(index)}
+                  onClick={() => {setActiveOrderTab(index);setActiveOrder(order)}}
                   className={`px-3 py-1 rounded-full text-xs font-medium transition-all ${
                     activeOrderTab === index
                       ? 'bg-white text-gray-900'
@@ -1108,7 +820,7 @@ export default function MenuPublicoPage() {
                     <span className={`text-xs font-medium ${isActive ? 'text-gray-900' : 'text-gray-400'}`}>
                       {stage.label}
                     </span>
-                    {/* Solo mostrar cronómetro si NO está entregado */}
+                    {/* Tiempo del pedido */}
                     {isCurrent && currentOrder.estado !== 'ENTREGADO' && (
                       <div className="flex items-center mt-1 bg-gray-100 rounded-full px-2 py-0.5">
                         <Timer className="h-3 w-3 mr-1 text-gray-500" />
@@ -1138,6 +850,8 @@ export default function MenuPublicoPage() {
             </div>
           </div>
 
+          {syncError&&<p role="alert" className="bg-amber-50 text-amber-900 p-2">{syncError}</p>}
+          <div className="mt-4"><AtencionMesa key={currentOrder.id} local={restaurant.id} token={table.token} visit={visit} order={currentOrder} links={table.links} onRequest={accepted}/></div>
           {/* Items del pedido */}
           <div className="mt-6 bg-white rounded-2xl shadow-lg p-4">
             <h3 className="font-bold mb-3">Detalle del pedido</h3>
@@ -1182,7 +896,7 @@ export default function MenuPublicoPage() {
           )}
 
           {/* Botón para agregar más productos (solo si está entregado) */}
-          {currentOrder.estado === 'ENTREGADO' && (
+          {currentOrder.estado === 'ENTREGADO' && !currentOrder.solicitud && (
             <div className="mt-6">
               <Button
                 className="w-full py-6 text-white text-lg"
@@ -1199,6 +913,7 @@ export default function MenuPublicoPage() {
           )}
         </div>
 
+        {currentOrder.estado==='ENTREGADO'&&currentOrder.solicitud&&<button className="px-5 py-3 mx-4 rounded-xl border bg-white text-slate-800" onClick={()=>setShowOrderStatus(false)}>Volver a la carta</button>}
         {/* Botón ver menú si no está entregado */}
         {currentOrder.estado !== 'ENTREGADO' && (
           <div className="fixed bottom-0 left-0 right-0 p-4 bg-white border-t">
@@ -1221,7 +936,7 @@ export default function MenuPublicoPage() {
 
       {/* Header con imagen de portada */}
       <div
-        className="relative h-40 bg-cover bg-center overflow-hidden"
+        className={config?.imagen_portada?"relative h-40 bg-cover bg-center overflow-hidden":"relative h-28 bg-cover bg-center overflow-hidden"}
         style={{
           backgroundColor: colors.secondary
         }}
@@ -1274,6 +989,10 @@ export default function MenuPublicoPage() {
         )}
       </div>
 
+      {syncError&&<p role="alert" className="bg-amber-50 text-amber-900 p-2">{syncError}</p>}
+      {paid&&<div className="px-4"><Redes links={table.links} paid/></div>}
+      {(table.mesa||activeOrder)&&<div className="px-4 pt-3"><AtencionMesa local={restaurant.id} token={table.token} visit={visit} mesa={table.mesa} order={activeOrder} links={table.links} onRequest={accepted}/></div>}
+      <div id="consultar"><MenuVoz local={restaurant.id} products={products} discount={getDiscountedPrice} open={openProductModal} format={formatPrice}/></div>
       {/* Barra de búsqueda y promociones */}
       <div className="bg-white shadow-sm px-4 py-3">
         <div className="flex items-center space-x-3">
@@ -1340,7 +1059,7 @@ export default function MenuPublicoPage() {
         <div className="px-4 py-3">
           <h2 className="text-base font-bold mb-2 flex items-center">
             <span className="text-yellow-500 mr-2">⭐</span>
-            Los más pedidos
+            Destacados de la carta
           </h2>
           <div className="flex overflow-x-auto space-x-2 pb-2 -mx-4 px-4 scrollbar-hide">
             {popularProducts.map(product => (
@@ -1892,7 +1611,8 @@ export default function MenuPublicoPage() {
                   <Input
                     type="text"
                     placeholder="Ej: 5"
-                    value={checkoutForm.mesa}
+                    value={table.mesa||checkoutForm.mesa}
+                    readOnly={!!table.mesa}
                     onChange={(e) => setCheckoutForm({ ...checkoutForm, mesa: e.target.value })}
                     className="text-center text-xl font-bold h-12"
                   />
@@ -1959,7 +1679,7 @@ export default function MenuPublicoPage() {
               <div className="flex justify-between items-center text-lg font-bold">
                 <span>Total</span>
                 <span style={{ color: colors.primary }}>
-                  {formatPrice(activeOrder?.estado === 'ENTREGADO' ? grandTotal : cartTotal)}
+                  {formatPrice(activeOrder?.estado === 'ENTREGADO' ? grandTotal : calculateTotalGeneral())}
                 </span>
               </div>
             </div>
@@ -1986,25 +1706,7 @@ export default function MenuPublicoPage() {
         </DialogContent>
       </Dialog>
 
-      {/* Modal de confirmación */}
-      <Dialog open={confirmModal} onOpenChange={setConfirmModal}>
-        <DialogContent className="max-w-sm mx-auto text-center">
-          <div className="py-6">
-            <div className="w-16 h-16 rounded-full bg-green-100 flex items-center justify-center mx-auto mb-4">
-              <Check className="h-8 w-8 text-green-500" />
-            </div>
-            <h3 className="text-xl font-bold mb-2">¡Pedido Enviado!</h3>
-            <p className="text-gray-600 mb-4">Tu pedido fue recibido. Puedes seguir el estado desde el menú.</p>
-            <Button
-              className="w-full text-white"
-              style={{ backgroundColor: colors.primary }}
-              onClick={() => { setConfirmModal(false); setShowOrderStatus(true) }}
-            >
-              Ver estado del pedido
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+
 
       {/* Modal de WhatsApp */}
       <Dialog open={whatsappModal} onOpenChange={setWhatsappModal}>
