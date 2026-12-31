@@ -1,4 +1,7 @@
 'use client'
+import { usePathname, useRouter } from 'next/navigation'
+import { CobrarVoz, VistaGrafico, DetalleCobros, editCharts } from './TableroVoz'
+import { cashQuery, chartQuery, routeFor, canAdvance, statusQuery } from '@/lib/vozTablero.mjs'
 import { createPortal, flushSync } from 'react-dom'
 import { useState, useRef, useEffect } from 'react'
 import { Mic, Square, AudioLines, Send, Loader2, ChevronRight, X } from 'lucide-react'
@@ -28,7 +31,14 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
     ? []
     : admin
       ? rights.report
-        ? ['Ventas de ayer', 'Productos de hoy', 'Pagos de esta semana', 'Compará hoy con ayer']
+        ? [
+            'Ventas de ayer',
+            'Productos de hoy',
+            'Pagos de esta semana',
+            'Compará hoy con ayer',
+            'Ganancias por mes',
+            'Detalle de cobros de hoy',
+          ]
         : []
       : ['Más vendidos', 'Más económicos', 'Promociones']
   const busy = !!stage,
@@ -172,7 +182,7 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
     }
     try {
       setStage('Preparando el reconocimiento local…')
-      const w = worker.current ?? new Worker('/salon-voz.js?v=3', { type: 'module' })
+      const w = worker.current ?? new Worker('/salon-voz.js?v=4', { type: 'module' })
       worker.current = w
       const offline =
         'No se pudo cargar el reconocimiento local. Verificá Internet y reintentá con este audio.'
@@ -389,7 +399,12 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
         {admin &&
           [
             ...(rights.order ? [['Armar pedido', 'Creame un pedido con ']] : []),
-            ...(rights.cash ? [['Buscar factura', 'Factura de ']] : []),
+            ...(rights.cash
+              ? [
+                  ['Buscar factura', 'Factura de '],
+                  ['Cobrar', 'Cobrá la mesa '],
+                ]
+              : []),
           ].map(([title, text]) => (
             <button
               key={title}
@@ -471,6 +486,9 @@ export function MenuVoz({ local, products, discount, open, format }) {
               <span className="flex-1 min-w-0 break-words">
                 {p.nombre}
                 {p.offer?.tipo === '2x1' ? ' · 2x1' : ''}
+                {p.ilustrativa && p.img_url && (
+                  <small className="block text-stone-600">Imagen meramente ilustrativa</small>
+                )}
               </span>
               <b>{format(p.offer?.precioFinal ?? p.precio_base)}</b>
               <ChevronRight size={16} />
@@ -572,7 +590,7 @@ export function ReporteVoz({ local, refresh, equipo }) {
     toggle(false)
     requestAnimationFrame(() => floating.current?.focus({ preventScroll: true }))
   }
-  if (!pos || (!equipo && !rights.order && !rights.report && !rights.cash)) return null
+  if (!pos || (!equipo && !rights.order && !rights.report && !rights.cash && !canAdvance(user))) return null
   return createPortal(
     open ? (
       <div
@@ -632,7 +650,28 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
   const [data, setData] = useState(null)
   const [date, setDate] = useState(localDay())
   const [view, setView] = useState('ventas')
+  const router = useRouter()
   async function query(input) {
+    const path = routeFor(input)
+    if (path) {
+      const permission = path === '/pagos' ? 'configuracion' : path.slice(1)
+      if (user?.permisos?.[permission] === false) throw Error('Tu perfil no tiene acceso a esa pantalla.')
+      return { kind: 'route', path }
+    }
+    if (cashQuery(input)) {
+      if (!rights.cash) throw Error('Necesitás permiso de caja para cobrar.')
+      return { kind: 'cash', ...(await salon('voicePending', { local, query: input })) }
+    }
+    if (statusQuery(input)) {
+      if (!canAdvance(user)) throw Error('Tu perfil no puede cambiar pedidos.')
+      return { kind: 'status', ...(await salon('voiceStatus', { local, query: input })) }
+    }
+    const chart = chartQuery(input)
+    if (chart) {
+      if (!rights.report) throw Error('Tu perfil no tiene acceso a reportes.')
+      if (['undo', 'remove'].includes(chart.mode)) return { kind: 'chart', chart }
+      return { kind: 'chart', chart, ...(await salon('chart', { local, chart })) }
+    }
     const kind = voiceIntent(input)
     if (kind === 'order') {
       if (!rights.order) throw Error('Tu perfil no tiene permiso para tomar pedidos.')
@@ -649,6 +688,8 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
     if (!rights.report)
       throw Error('Podés pedir un pedido nuevo o consultar las funciones habilitadas para tu perfil.')
     const range = reportQuery(input)
+    range.details = /detalle|desglos|movimientos|listado|cobros/.test(normalize(input))
+    if (range.details && range.type === 'ventas') range.type = 'medios'
     const [result, previous] = await Promise.all([
       salon('report', { local, ...range }),
       range.compare ? salon('report', { local, ...range, ...range.compare }) : null,
@@ -656,13 +697,21 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
     return { kind, ...range, ...result, previous }
   }
   function receive(data) {
+    if (data.kind === 'route') {
+      dismiss()
+      router.push(data.path)
+      return
+    }
+    if (data.kind === 'status') refresh?.()
+    if (data.kind === 'chart' && data.chart.mode !== 'preview')
+      data.status = editCharts(local, user, data.chart)
     if (data.kind === 'report') {
       setView(data.type)
       setDate(data.start)
     }
     setData(data)
   }
-  if (!equipo && !rights.order && !rights.report && !rights.cash) return null
+  if (!equipo && !rights.order && !rights.report && !rights.cash && !canAdvance(user)) return null
   const close = () => setData(null)
   const fmt = formatCurrency
   return (
@@ -681,7 +730,11 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
           <span className="text-xs text-slate-500">
             {equipo
               ? 'Decí “Empecé”, “Ya terminé” o “Entregado” con el nombre y la mesa.'
-              : [rights.report && 'Reportes', rights.cash && 'Facturas', rights.order && 'Pedidos']
+              : [
+                  rights.report && 'Reportes y gráficos',
+                  rights.cash && 'Caja y facturas',
+                  (rights.order || canAdvance(user)) && 'Pedidos',
+                ]
                   .filter(Boolean)
                   .join(' · ')}
           </span>
@@ -742,6 +795,13 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
           {data.error && <p role="alert">{data.error}</p>}
         </div>
       )}
+      {data?.kind === 'status' && (
+        <p role="status" className="p-3 mt-3 bg-green-50 rounded-lg">
+          {data.message}
+        </p>
+      )}
+      {data?.kind === 'cash' && <CobrarVoz data={data} dismiss={dismiss} refresh={refresh} />}
+      {data?.kind === 'chart' && <VistaGrafico local={local} user={user} data={data} />}
       {data?.kind === 'order' && (
         <PedidoVoz key={data.key} local={local} data={data} close={close} refresh={refresh} />
       )}
@@ -815,6 +875,7 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
                   </button>
                 ))}
               </div>
+              <DetalleCobros rows={data.detail} fmt={fmt} />
               {view === 'clientes' ? (
                 <Bars title="Ventas por nombre de cliente" values={data.clients} money={fmt} />
               ) : view === 'productos' ? (
@@ -843,4 +904,27 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
       )}
     </section>
   )
+}
+
+export function VozOtrasPantallas() {
+  const { user, restaurant } = useAuth()
+  const path = usePathname()
+  if (
+    !user ||
+    !restaurant?.id ||
+    ![
+      '/stock',
+      '/clientes',
+      '/configuracion',
+      '/configuracion-factura',
+      '/cupones',
+      '/kds',
+      '/menu',
+      '/menu-digital',
+      '/pagos',
+      '/panel-desarrollador',
+    ].includes(path)
+  )
+    return null
+  return <ReporteVoz key={path + restaurant.id} local={restaurant.id} />
 }
