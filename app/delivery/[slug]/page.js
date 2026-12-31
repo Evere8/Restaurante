@@ -244,7 +244,7 @@ export default function MenuPublicoPage() {
       }
 
       // Agregar info de categoría manualmente
-      const productsWithCat = (prods || []).map(p => {
+      const productsWithCat = (prods || []).filter(p => Number(p.precio_base) >= 0).map(p => {
         const category = cats?.find(c => c.id === p.category_id)
         const subcategory = p.subcategory_id ? subCategories.find(sc => sc.id === p.subcategory_id) : null
         return {
