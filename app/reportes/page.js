@@ -370,7 +370,7 @@ export default function ReportesPage() {
       <Sidebar />
       <div className="flex-1 overflow-auto">
         <div className="container mx-auto px-4 py-6 lg:pl-9">
-          <div className="mb-6">
+          <div className="mb-6 pr-12 lg:pr-0">
             <h1 className="text-3xl font-bold text-gray-800">Reportes y Análisis</h1>
             <p className="text-gray-600">Análisis de ventas, costos, rentabilidad y consumo</p>
           </div>
@@ -406,7 +406,7 @@ export default function ReportesPage() {
           </Card>
 
           <Tabs defaultValue="ventas" className="space-y-4">
-            <TabsList className="grid w-full grid-cols-6">
+            <TabsList className="grid h-auto w-full grid-cols-2 gap-1 sm:grid-cols-3 xl:grid-cols-6 [&>button]:min-h-10 [&>button]:whitespace-normal [&>button]:px-1">
               <TabsTrigger value="ventas">Ventas</TabsTrigger>
               <TabsTrigger value="productos">Productos Vendidos</TabsTrigger>
               <TabsTrigger value="costos">Costos</TabsTrigger>
