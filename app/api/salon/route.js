@@ -13,6 +13,16 @@ import {
   canManage,
   canReport,
 } from '@/lib/salon.mjs'
+import {
+  voiceRights,
+  quote,
+  checkDraft,
+  customerName,
+  matchName,
+  invoiceQuery,
+  filterSales,
+} from '@/lib/accionesVoz.mjs'
+import { paidHistoryStart } from '@/lib/paidHistory.mjs'
 import { interval, localDay, move, summary } from '@/lib/voz.mjs'
 
 export const dynamic = 'force-dynamic'
@@ -35,6 +45,7 @@ async function read(query) {
   const { data, error } = await query
   if (error) {
     const msg = {
+      VOZ_DUPLICADO: 'Ese envío ya fue confirmado. Revisá Pedidos.',
       QR_INVALIDO: 'El QR ya no está vigente. Pedile ayuda al mesero.',
       PEDIDO_INVALIDO: 'Pedido no disponible.',
       NO_ENTREGADO: 'Esperá a que el mesero marque tu pedido como entregado.',
@@ -106,7 +117,7 @@ async function staff(db, session, b) {
   return user
 }
 const since = (n) => new Date(Date.now() - n * 3600000).toISOString()
-async function sales(db, local, start, end, publicRank = false) {
+async function sales(db, local, start, end, publicRank = false, options = {}) {
   let from, to
   try {
     ;[from, to] = interval(start, end)
@@ -116,7 +127,7 @@ async function sales(db, local, start, end, publicRank = false) {
   const rows = []
   const fields = publicRank
     ? 'id,order_items(menu_item_id,cantidad)'
-    : 'id,total,metodo_pago,fecha_pago,order_items(nombre_item_snapshot,cantidad)'
+    : 'id,total,metodo_pago,fecha_pago,customer_nombre,nombre_cuenta,customers(nombre,restaurant_id),order_items(nombre_item_snapshot,cantidad)'
   let withTip = !publicRank
   for (let offset = 0; ; offset += 300) {
     const query = () =>
@@ -138,7 +149,10 @@ async function sales(db, local, start, end, publicRank = false) {
     rows.push(...batch)
     if (batch.length < 300) break
   }
-  if (!publicRank) return summary(rows, start === end)
+  if (!publicRank) {
+    for (const row of rows) if (row.customers?.restaurant_id !== local) row.customers = null
+    return summary(filterSales(rows, options), start === end, options.limit)
+  }
   const counts = new Map()
   for (const o of rows)
     for (const i of o.order_items || [])
@@ -179,7 +193,17 @@ async function track(db, local, digest) {
 const cache = new Map()
 const attempts = new Map()
 function limit(req, action) {
-  const quota = { login: 25, order: 100, call: 80, bill: 80, ranking: 200, report: 60 }[action]
+  const quota = {
+    login: 25,
+    order: 100,
+    call: 80,
+    bill: 80,
+    ranking: 200,
+    report: 60,
+    voiceInvoices: 60,
+    voiceMenu: 80,
+    voiceCreate: 60,
+  }[action]
   if (typeof quota !== 'number') return
   const key =
     action + ':' + (req.headers.get('x-vercel-forwarded-for') || req.headers.get('x-real-ip') || 'local')
@@ -297,12 +321,205 @@ async function guest(db, b) {
   )
   return json(await track(db, local, digest))
 }
+async function voiceMenu(db, local, ids) {
+  const [menu, promos] = await Promise.all([
+    (async () => {
+      const items = []
+      for (let offset = 0; ; offset += 300) {
+        let q = db
+          .from('menu_items')
+          .select('id,nombre,precio_base')
+          .eq('restaurant_id', local)
+          .eq('disponible', true)
+          .gte('precio_base', 0)
+          .order('nombre')
+          .order('id')
+        if (ids) q = q.in('id', ids)
+        const page = await read(q.range(offset, offset + 299))
+        items.push(...page)
+        if (page.length < 300) return items
+      }
+    })(),
+    read(
+      db
+        .from('promociones')
+        .select('id,tipo_descuento,porcentaje_descuento,promocion_items(menu_item_id)')
+        .eq('restaurant_id', local)
+        .eq('activa', true)
+        .order('id'),
+    ),
+  ])
+  return { menu, promos }
+}
+async function createVoiceOrder(db, u, b) {
+  const { local, key, lines, method, tipo, estado } = b
+  checkDraft(u, b)
+  check(Array.isArray(lines) && lines.length > 0 && lines.length <= 25 && lines.every((l) => uuid(l?.id)))
+  const payload = {
+    tipo,
+    estado,
+    metodo: method || null,
+    mesa: tipo === 'SALA' ? label(b.mesa) : '',
+    nombre: trim(b.name, 80),
+    nota: trim(b.note, 180),
+  }
+  const fingerprint = hash(JSON.stringify({ payload, lines, expected: b.expected }))
+  const previous = await read(
+    db
+      .from('voz_confirmaciones')
+      .select('pedido,huella')
+      .eq('clave', key)
+      .eq('personal', u.id)
+      .eq('local_id', local)
+      .maybeSingle(),
+  )
+  if (previous) {
+    check(
+      previous.huella === fingerprint,
+      'El pedido anterior ya se guardó. Revisá Pedidos antes de continuar.',
+      409,
+    )
+    return json({ id: previous.pedido })
+  }
+  const { menu, promos } = await voiceMenu(
+    db,
+    local,
+    lines.map((l) => l.id),
+  )
+  const current = quote(lines, menu, promos)
+  check(
+    JSON.stringify(current) === JSON.stringify(b.expected),
+    'Cambió la carta. Revisá nuevamente los importes antes de confirmar.',
+    409,
+  )
+  const id = await read(
+    db.rpc('confirmar_pedido_voz', {
+      p_clave: key,
+      p_local: local,
+      p_usuario: u.id,
+      p_huella: fingerprint,
+      p_pedido: { ...payload, ...current },
+    }),
+  )
+  return json({ id })
+}
+async function voiceInvoices(db, b) {
+  const { local, order } = b
+  const cutoff = paidHistoryStart()
+  let from, to
+  if (order) check(uuid(order))
+  else {
+    check(typeof b.query === 'string' && b.query.length <= 240)
+    let range
+    try {
+      range = invoiceQuery(b.query)
+      ;[from, to] = interval(range.start, range.end)
+    } catch (e) {
+      throw new SalonError(e.message)
+    }
+    check(range.name.length <= 100)
+    const matches = [],
+      suggestions = []
+    for (let i = 0; ; i += 250) {
+      const page = await read(
+        db
+          .from('orders')
+          .select('*,customers(nombre,restaurant_id)')
+          .eq('restaurant_id', local)
+          .eq('estado', 'PAGADO')
+          .or(
+            'and(fecha_pago.gte.' +
+              from +
+              ',fecha_pago.lt.' +
+              to +
+              '),and(fecha_pago.is.null,created_at.gte.' +
+              from +
+              ',created_at.lt.' +
+              to +
+              ')',
+          )
+          .order('fecha_pago', { ascending: false, nullsFirst: false })
+          .order('id')
+          .range(i, i + 249),
+      )
+      for (const row of page) {
+        if (row.customers?.restaurant_id !== local) row.customers = null
+        const exact = matchName(row, range.name)
+        if (exact || (suggestions.length < 21 && matchName(row, range.name, true)))
+          (exact ? matches : suggestions).push({
+            id: row.id,
+            name: customerName(row),
+            date: row.fecha_pago || row.created_at,
+            total: Number(row.total),
+            mesa: row.mesa,
+          })
+        if (matches.length > 20) break
+      }
+      if (matches.length > 20 || page.length < 250) break
+    }
+    const found = matches.length ? matches : suggestions
+    return json({
+      ...range,
+      similar: !matches.length && !!suggestions.length,
+      more: found.length > 20,
+      results: found.slice(0, 20),
+    })
+  }
+  const row = await read(
+    db
+      .from('orders')
+      .select(
+        '*,customers(nombre,ruc,restaurant_id),order_items(nombre_item_snapshot,cantidad,precio_unitario)',
+      )
+      .eq('id', order)
+      .eq('restaurant_id', local)
+      .eq('estado', 'PAGADO')
+      .or('fecha_pago.gte.' + cutoff + ',and(fecha_pago.is.null,created_at.gte.' + cutoff + ')')
+      .maybeSingle(),
+  )
+  check(row?.order_items?.length, 'No encontramos el detalle de ese cobro.', 404)
+  if (row.customers?.restaurant_id !== local) row.customers = null
+  const cfg = await db
+    .from('factura_config')
+    .select('config')
+    .eq('restaurant_id', local)
+    .eq('tipo', 'factura')
+    .maybeSingle()
+  if (cfg.error && !['PGRST205', '42P01'].includes(cfg.error.code)) await read(cfg)
+  return json({
+    name: customerName(row),
+    ruc: row.factura_ruc || row.customers?.ruc || row.customer_ruc || '',
+    date: row.fecha_pago || row.created_at,
+    condition: row.factura_condicion || 'CONTADO',
+    items: row.order_items,
+    total: Number(row.total),
+    config: cfg.data?.config || null,
+  })
+}
+
 async function team(db, b, session) {
   const u = await staff(db, session, b)
   const { action, local } = b
+  const rights = voiceRights(u)
+  if (action === 'voiceMenu') {
+    check(rights.order, 'Sin permiso para pedidos.', 403)
+    return json(await voiceMenu(db, local))
+  }
+  if (action === 'voiceCreate') return createVoiceOrder(db, u, b)
+  if (action === 'voiceInvoices') {
+    check(rights.cash, 'Sin permiso para consultar facturas.', 403)
+    return voiceInvoices(db, b)
+  }
   if (action === 'report') {
     check(canReport(u), 'Sin permiso para ver reportes.', 403)
-    return json(await sales(db, local, b.start, b.end))
+    const limit = Number.isInteger(b.limit) ? Math.max(1, Math.min(b.limit, 30)) : 8
+    return json(
+      await sales(db, local, b.start, b.end, false, {
+        limit,
+        name: trim(b.name, 90),
+        method: trim(b.method, 30),
+      }),
+    )
   }
   if (['config', 'generate', 'links', 'rotate'].includes(action)) {
     check(canManage(u), 'No tenés permiso para editar la configuración del salón.', 403)
@@ -330,9 +547,7 @@ async function team(db, b, session) {
       await read(db.from('salon_redes').upsert({ restaurant_id: local, ...socials(b.links) }))
     const [tables, links] = await Promise.all([
       read(db.from('salon_mesas').select('id,mesa,token').eq('restaurant_id', local).order('mesa')),
-      read(
-        db.from('salon_redes').select('maps,instagram,facebook').eq('restaurant_id', local).maybeSingle(),
-      ),
+      read(db.from('salon_redes').select('maps,instagram,facebook').eq('restaurant_id', local).maybeSingle()),
     ])
     return json({ tables, links: socials(links) })
   }
@@ -393,9 +608,7 @@ async function team(db, b, session) {
       .filter((a) =>
         a.tipo === 'MOZO'
           ? Date.parse(a.creado) >= Date.now() - 7200000
-          : a.orders?.estado === 'ENTREGADO' &&
-            a.orders.restaurant_id === local &&
-            a.orders.mesa === a.mesa,
+          : a.orders?.estado === 'ENTREGADO' && a.orders.restaurant_id === local && a.orders.mesa === a.mesa,
       )
       .map(({ ruc, orders, ...a }) => ({
         ...a,
