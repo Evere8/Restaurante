@@ -5,214 +5,213 @@ import { salon } from '@/lib/salon.mjs'
 import { localDay, parseReport, display, menuQuery, normalize } from '@/lib/voz.mjs'
 import { useCurrency } from '@/contexts/CurrencyContext'
 
+import { iniciarCaptura, prepararMuestras } from '@/lib/capturaVoz.mjs'
+
 function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
-  const [input, setInput] = useState('')
-  const [stage, setStage] = useState('')
-  const [error, setError] = useState('')
-  const [notes, setNotes] = useState(false)
-  const record = useRef(null),
-    stopTimer = useRef(null)
+  const [input, setInput] = useState(''),
+    [stage, setStage] = useState(''),
+    [error, setError] = useState(''),
+    [seconds, setSeconds] = useState(0),
+    [level, setLevel] = useState(0),
+    [retry, setRetry] = useState(null),
+    [expired, setExpired] = useState(false)
   const picker = useRef(null),
-    mic = useRef(null),
+    capture = useRef(null),
     worker = useRef(null),
     timer = useRef(null),
     sequence = useRef(0)
   const hints = admin
     ? ['Ventas de ayer', 'Productos de hoy', 'Pagos de esta semana']
     : ['Más vendidos', 'Más económicos', 'Promociones']
-  const cancel = () => {
+  const busy = !!stage,
+    listening = stage === 'fast' || stage === 'local'
+  function dispose() {
     sequence.current++
-    const r = mic.current
-    mic.current = null
-    r?.abort()
-    clearTimeout(stopTimer.current)
-    const current = record.current
-    record.current = null
-    current?.stream.getTracks().forEach((t) => t.stop())
+    capture.current?.cancel()
+    capture.current = null
     clearTimeout(timer.current)
     worker.current?.terminate()
     worker.current = null
   }
-  useEffect(() => () => cancel(), [])
+  useEffect(() => () => dispose(), [])
+  function cancel() {
+    dispose()
+    setStage('')
+    setError('')
+    setRetry(null)
+    setInput('')
+  }
   async function ask(value) {
-    if (!value.trim()) return
-    setInput(value)
+    const text = value.trim()
+    if (!text) return
+    const seq = ++sequence.current
+    setInput(text)
     setStage('Buscando…')
     setError('')
+    setExpired(false)
+    setRetry(null)
     onClear()
-    const n = ++sequence.current
     try {
-      const data = await query(value)
-      if (n === sequence.current) onResult(data)
+      const data = await query(text)
+      if (seq === sequence.current) onResult(data)
     } catch (e) {
-      if (n === sequence.current) setError(e.message)
+      if (seq === sequence.current) {
+        setExpired(e.status === 401)
+        setError(e.status === 401 ? 'La sesión de reportes venció. Volvé a ingresar al sistema.' : e.message)
+      }
     } finally {
-      if (n === sequence.current) setStage('')
+      if (seq === sequence.current) setStage('')
     }
   }
-  async function recordLocal() {
-    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
-      setNotes(true)
-      setError('Este navegador no admite dictado. Adjuntá una nota de voz o escribí tu pregunta.')
+  function start(local = false) {
+    if (listening) {
+      capture.current?.send()
       return
     }
+    if (busy || capture.current) return
     const seq = ++sequence.current
-    setStage('Solicitando micrófono…')
-    let stream
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      if (seq !== sequence.current) {
-        stream.getTracks().forEach((t) => t.stop())
-        return
-      }
-      const rec = new MediaRecorder(stream),
-        parts = []
-      record.current = rec
-      rec.ondataavailable = (e) => {
-        if (e.data.size) parts.push(e.data)
-      }
-      rec.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop())
-        clearTimeout(stopTimer.current)
-        if (seq !== sequence.current) return
-        record.current = null
-        transcribe(new Blob(parts, { type: rec.mimeType }))
-      }
-      rec.start()
-      setStage('Escuchando…')
-      stopTimer.current = setTimeout(() => {
-        if (rec.state === 'recording') rec.stop()
-      }, 24000)
-    } catch {
-      stream?.getTracks().forEach((t) => t.stop())
-      record.current = null
-      setStage('')
-      setError('Permití el acceso al micrófono o escribí tu consulta.')
-    }
-  }
-  function start() {
-    if (record.current) {
-      if (record.current.state === 'recording') record.current.stop()
-      return
-    }
-    if (mic.current) {
-      mic.current.stop()
-      return
-    }
+    setInput('')
     setError('')
-    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition
-    if (!Recognition) {
-      setNotes(true)
-      recordLocal()
-      return
-    }
-    try {
-      const r = new Recognition()
-      mic.current = r
-      r.lang = 'es-PY'
-      r.interimResults = true
-      r.continuous = false
-      setStage('Escuchando…')
-      let phrase = ''
-      r.onresult = (e) => {
-        if (mic.current !== r) return
-        phrase = Array.from(e.results)
-          .map((i) => i[0].transcript)
-          .join(' ')
-          .trim()
-        setInput(phrase)
-        if (e.results[e.results.length - 1].isFinal && phrase) {
-          mic.current = null
-          r.stop()
-          ask(phrase)
+    setExpired(false)
+    setRetry(null)
+    setLevel(0)
+    setSeconds(0)
+    setStage('Solicitando permiso para usar el micrófono…')
+    onClear()
+    // Registrar la captura antes de procesar callbacks sincrónicos del dispositivo.
+    const c = iniciarCaptura({
+      local,
+      onReady: (mode) => {
+        if (seq === sequence.current) setStage(mode === 'sending' ? 'Procesando la grabación…' : mode)
+      },
+      onLevel: (l, s) => {
+        if (seq === sequence.current) {
+          setLevel(l)
+          setSeconds(s)
         }
-      }
-      r.onend = () => {
-        if (mic.current !== r) return
-        mic.current = null
-        setStage('')
-        if (phrase) ask(phrase)
-        else setError('No escuché la pregunta. Intentá de nuevo.')
-      }
-      r.onerror = (e) => {
-        if (mic.current !== r) return
-        mic.current = null
-        setStage('')
-        setError(
-          e.error === 'not-allowed'
-            ? 'Permití el micrófono en el navegador o escribí la consulta.'
-            : 'No se pudo reconocer la voz. Probá adjuntar un audio o escribir la consulta.',
-        )
-      }
-      r.start()
-    } catch {
-      mic.current = null
-      setStage('')
-      setError('No se pudo iniciar el micrófono. Podés escribir la pregunta.')
-    }
+      },
+      onText: (text, final) => {
+        if (seq !== sequence.current) return
+        if (!final) setInput(text)
+        else {
+          capture.current = null
+          ask(text)
+        }
+      },
+      onAudio: (audio) => {
+        if (seq === sequence.current) {
+          capture.current = null
+          transcribe(audio)
+        }
+      },
+      onError: (message) => {
+        if (seq === sequence.current) {
+          sequence.current++
+          capture.current = null
+          setStage('')
+          setError(message)
+        }
+      },
+    })
+    if (seq === sequence.current) capture.current = c
   }
-  async function file(e) {
+  function file(e) {
     const audio = e.target.files?.[0]
     e.target.value = ''
-    if (audio) transcribe(audio)
+    if (audio && !busy) transcribe(audio)
   }
   async function transcribe(audio) {
     const seq = ++sequence.current
     setError('')
+    setExpired(false)
+    setInput('')
+    setRetry(null)
+    onClear()
     setStage('Preparando audio…')
+    function fail(message, again = false) {
+      if (seq !== sequence.current) return
+      dispose()
+      setStage('')
+      setError(message)
+      if (again) setRetry(audio)
+    }
+    const watch = () => {
+      clearTimeout(timer.current)
+      timer.current = setTimeout(
+        () =>
+          fail(
+            'La transcripción tardó demasiado. Revisá tu conexión y reintentá con la misma grabación.',
+            true,
+          ),
+        180000,
+      )
+    }
+    watch()
+    let samples
     try {
-      if (audio.size > 8000000) throw new Error('Elegí un archivo menor a 8 MB.')
+      if (!audio.size || audio.size > 8000000)
+        throw new Error('Elegí un audio de hasta 8 MB que tenga contenido.')
       const decoder = new OfflineAudioContext(1, 1, 16000)
       const buffer = await decoder.decodeAudioData(await audio.arrayBuffer())
-      if (buffer.duration > 30 || buffer.duration < 0.3)
-        throw new Error('Elegí un audio de entre 1 y 30 segundos.')
       if (seq !== sequence.current) return
-      const samples = buffer.getChannelData(0).slice()
-      setStage('Transcribiendo en este dispositivo…')
-      const w = worker.current ?? new Worker('/salon-voz.js', { type: 'module' })
+      samples = prepararMuestras(
+        Array.from({ length: buffer.numberOfChannels }, (_, i) => buffer.getChannelData(i)),
+      )
+    } catch (e) {
+      return fail(
+        e.name === 'Error' ? e.message : 'El navegador no pudo leer ese formato. Probá con MP3 o WAV.',
+      )
+    }
+    try {
+      setStage('Preparando el reconocimiento local…')
+      const w = worker.current ?? new Worker('/salon-voz.js?v=3', { type: 'module' })
       worker.current = w
-      const fail = () => {
-        if (seq !== sequence.current) return
-        cancel()
-        setStage('')
-        setError('No pude transcribir el audio. Probá con el micrófono o escribí tu pregunta.')
-      }
-      timer.current = setTimeout(fail, 180000)
-      w.onerror = fail
+      const offline =
+        'No se pudo cargar el reconocimiento local. Verificá Internet y reintentá con este audio.'
+      w.onerror = () => fail(offline, true)
       w.onmessage = ({ data }) => {
         if (seq !== sequence.current) return
+        if (data.status) {
+          watch()
+          setStage(data.status)
+          return
+        }
         clearTimeout(timer.current)
         if (data.text) ask(data.text)
-        else fail()
+        else if (data.error === 'empty')
+          fail('No detecté palabras claras. Acercate al micrófono y repetí la pregunta.')
+        else
+          fail(
+            data.error === 'decode'
+              ? 'El dispositivo no pudo transcribir el audio. Cerrá otras pestañas y reintentá.'
+              : offline,
+            true,
+          )
       }
       w.postMessage(samples, [samples.buffer])
-    } catch (e) {
-      if (seq === sequence.current) {
-        setStage('')
-        setError(e.name === 'Error' ? e.message : 'El dispositivo no pudo leer ese audio. Probá MP3 o WAV.')
-      }
+    } catch {
+      fail('No se pudo iniciar el reconocimiento en este navegador. Reintentá con el audio guardado.', true)
     }
   }
-  const busy = !!stage,
-    listening = stage === 'Escuchando…'
   return (
     <div className="space-y-2">
       <form
         className="flex gap-2 items-center"
         onSubmit={(e) => {
           e.preventDefault()
-          ask(input)
+          if (listening) capture.current?.send()
+          else if (!busy) ask(input)
         }}
       >
         <button
           type="button"
-          aria-label={listening ? 'Detener dictado' : 'Consultar por voz'}
-          title="Consultar por voz"
+          aria-label={listening ? 'Finalizar y enviar audio' : 'Consultar por voz'}
+          title={listening ? 'Finalizar y enviar audio' : 'Consultar por voz'}
           disabled={busy && !listening}
-          onClick={start}
+          onClick={() => start()}
           className={
             'flex shrink-0 items-center justify-center rounded-full h-11 w-11 text-white disabled:opacity-60 ' +
-            (listening ? 'bg-red-600 animate-pulse' : 'bg-orange-600 hover:bg-orange-700')
+            (listening ? 'bg-red-600' : 'bg-orange-600 hover:bg-orange-700')
           }
         >
           {listening ? <Square size={17} fill="currentColor" /> : <Mic size={21} />}
@@ -223,7 +222,9 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
             aria-label={admin ? 'Consulta de reportes' : 'Consulta de la carta'}
             value={input}
             maxLength={180}
-            placeholder={admin ? 'Ventas del 12 de mayo' : 'Preguntá por un plato'}
+            placeholder={
+              listening ? 'Hablá ahora…' : admin ? 'Ventas del 12 de mayo' : 'Preguntá por un plato'
+            }
             disabled={busy}
             onChange={(e) => setInput(e.target.value)}
           />
@@ -232,8 +233,7 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
               type="button"
               className="px-2 text-gray-500"
               onClick={() => {
-                setInput('')
-                setError('')
+                cancel()
                 onClear()
               }}
               aria-label="Borrar consulta"
@@ -244,13 +244,94 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
           <button
             type="submit"
             className="h-11 w-11 shrink-0 grid place-items-center text-orange-700 disabled:text-gray-400"
-            disabled={busy || !input.trim()}
-            aria-label="Consultar"
+            disabled={!listening && (busy || !input.trim())}
+            aria-label={listening ? 'Enviar grabación' : 'Consultar'}
           >
             {busy && !listening ? <Loader2 className="animate-spin" size={18} /> : <Send size={18} />}
           </button>
         </div>
       </form>
+      {listening ? (
+        <div className="rounded-xl bg-orange-50 border border-orange-100 p-3 space-y-2">
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-medium text-red-800 tabular-nums flex items-center gap-1.5">
+              <span className="h-2 w-2 bg-red-600 rounded-full animate-pulse" />
+              0:{String(seconds).padStart(2, '0')}
+            </span>
+            <div
+              className="h-2 flex-1 rounded-full bg-orange-100 overflow-hidden"
+              role="meter"
+              aria-label="Nivel del micrófono"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(level * 100)}
+            >
+              <div
+                className="h-full rounded-full bg-orange-600 transition-all duration-100"
+                style={{ width: Math.round(level * 100) + '%' }}
+              />
+            </div>
+            <span className="text-xs text-slate-600">30 s máx.</span>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <p className="text-sm basis-full sm:basis-auto sm:flex-1 min-w-[140px] text-slate-800" role="status">
+              {stage === 'local' ? 'Grabando en este dispositivo…' : 'Escuchando…'} Al terminar, hacé una
+              pausa o enviá el audio.
+            </p>
+            <button type="button" onClick={cancel} className="py-2 px-2 text-xs text-slate-700 underline">
+              Cancelar
+            </button>
+            <button
+              type="button"
+              onClick={() => capture.current?.send()}
+              className="inline-flex items-center gap-2 bg-orange-700 rounded-lg px-3 py-2.5 font-medium text-sm text-white"
+            >
+              <Send size={15} />
+              Enviar audio
+            </button>
+          </div>
+        </div>
+      ) : busy ? (
+        <div className="space-y-1 rounded-lg bg-slate-50 px-3 py-2">
+          <div className="flex items-center gap-2 text-sm text-slate-800">
+            <span className="flex-1" role="status">
+              {stage}
+            </span>
+            <button onClick={cancel} type="button" className="text-xs underline p-2">
+              Cancelar
+            </button>
+          </div>
+          {/local|Descargando/.test(stage) && (
+            <div className="text-xs text-slate-600">
+              El primer uso descarga el modelo de voz. Te recomendamos Wi-Fi.
+            </div>
+          )}
+        </div>
+      ) : null}
+      {error && (
+        <div className="p-3 bg-amber-50 rounded-lg text-sm text-amber-950">
+          <p role="alert">{error}</p>
+          {retry && (
+            <div className="flex gap-3 flex-wrap mt-1">
+              <button
+                type="button"
+                onClick={() => transcribe(retry)}
+                className="font-semibold underline py-1"
+              >
+                Reintentar con este audio
+              </button>
+              <button type="button" onClick={cancel} className="underline py-1">
+                Descartar audio
+              </button>
+            </div>
+          )}
+          {expired && (
+            <a className="font-semibold underline" href="/login">
+              Iniciar sesión
+            </a>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap gap-1.5">
         {admin && (
           <div className="flex items-center gap-1">
@@ -259,6 +340,7 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
               className="border bg-white rounded-lg p-1.5 text-sm"
               aria-label="Día del reporte por voz"
               value={date}
+              disabled={busy}
               onChange={(e) => setDate(e.target.value)}
             />
             <button
@@ -282,64 +364,37 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
             {x}
           </button>
         ))}
+        <input
+          type="file"
+          accept="audio/*,.wav,.mp3,.m4a,.ogg,.oga,.opus,.webm,.aac"
+          hidden
+          ref={picker}
+          onChange={file}
+        />
         <button
           type="button"
           disabled={busy}
-          onClick={() => setNotes(!notes)}
-          aria-expanded={notes}
+          onClick={() => picker.current?.click()}
+          title="Hasta 30 segundos y 8 MB"
           className="flex items-center gap-1 p-2 text-xs text-slate-600"
         >
           <AudioLines size={16} /> Adjuntar audio
         </button>
+        {error && !expired && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => start(true)}
+            className="flex gap-1 items-center underline text-xs px-2 text-slate-700"
+          >
+            Grabar en este dispositivo
+          </button>
+        )}
       </div>
-      {notes && (
-        <div className="bg-slate-50 rounded-lg p-3 text-xs text-slate-700">
-          Audio de hasta 30 segundos. Descarga inicial del modelo de voz en tu dispositivo. Se recomienda
-          Wi-Fi.
-          <input type="file" accept="audio/*,.m4a,.ogg,.opus" hidden ref={picker} onChange={file} />
-          <button
-            type="button"
-            onClick={() => picker.current?.click()}
-            disabled={busy}
-            className="ml-1 underline font-medium"
-          >
-            Elegir audio
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={recordLocal}
-            className="ml-3 underline font-medium"
-          >
-            Grabar acá
-          </button>
-        </div>
-      )}
-      {stage && (
-        <div className="text-sm text-gray-600" role="status">
-          {stage}{' '}
-          {busy && !listening && (
-            <button
-              onClick={() => {
-                cancel()
-                setStage('')
-              }}
-              type="button"
-              className="underline"
-            >
-              Cancelar
-            </button>
-          )}
-        </div>
-      )}
-      {error && (
-        <p className="text-red-700 text-sm" role="alert">
-          {error}
-        </p>
-      )}
     </div>
   )
 }
+
 export function MenuVoz({ local, products, discount, open, format }) {
   const [answer, setAnswer] = useState(null)
   async function query(value) {
@@ -416,7 +471,7 @@ export function ReporteVoz({ local }) {
   }
   const fmt = formatCurrency
   return (
-    <section className="p-4 sm:p-5 mb-6 border rounded-xl bg-white shadow-sm text-gray-900">
+    <section className="scroll-mt-16 p-4 sm:p-5 mb-6 border rounded-xl bg-white shadow-sm text-gray-900">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
         <h2 className="font-semibold">Reportes por voz</h2>
       </div>
