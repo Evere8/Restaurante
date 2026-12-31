@@ -1,13 +1,17 @@
 'use client'
+import { createPortal, flushSync } from 'react-dom'
 import { useState, useRef, useEffect } from 'react'
 import { Mic, Square, AudioLines, Send, Loader2, ChevronRight, X } from 'lucide-react'
+import { FacturasVoz, PedidoVoz } from './OperacionesVoz'
+import { voiceRights, voiceIntent, orderDraft, reportQuery } from '@/lib/accionesVoz.mjs'
+import { useAuth } from '@/contexts/AuthContext'
 import { salon } from '@/lib/salon.mjs'
-import { localDay, parseReport, display, menuQuery, normalize } from '@/lib/voz.mjs'
+import { localDay, display, menuQuery, normalize } from '@/lib/voz.mjs'
 import { useCurrency } from '@/contexts/CurrencyContext'
 
 import { iniciarCaptura, prepararMuestras } from '@/lib/capturaVoz.mjs'
 
-function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
+function InputVoz({ mic, admin = false, rights, query, onResult, onClear, date, setDate }) {
   const [input, setInput] = useState(''),
     [stage, setStage] = useState(''),
     [error, setError] = useState(''),
@@ -21,7 +25,9 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
     timer = useRef(null),
     sequence = useRef(0)
   const hints = admin
-    ? ['Ventas de ayer', 'Productos de hoy', 'Pagos de esta semana']
+    ? rights.report
+      ? ['Ventas de ayer', 'Productos de hoy', 'Pagos de esta semana', 'Compará hoy con ayer']
+      : []
     : ['Más vendidos', 'Más económicos', 'Promociones']
   const busy = !!stage,
     listening = stage === 'fast' || stage === 'local'
@@ -205,6 +211,7 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
       >
         <button
           type="button"
+          ref={mic}
           aria-label={listening ? 'Finalizar y enviar audio' : 'Consultar por voz'}
           title={listening ? 'Finalizar y enviar audio' : 'Consultar por voz'}
           disabled={busy && !listening}
@@ -221,9 +228,17 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
             className="min-w-0 bg-transparent px-3 py-2 flex-1 text-base text-gray-900"
             aria-label={admin ? 'Consulta de reportes' : 'Consulta de la carta'}
             value={input}
-            maxLength={180}
+            maxLength={admin ? 360 : 180}
             placeholder={
-              listening ? 'Hablá ahora…' : admin ? 'Ventas del 12 de mayo' : 'Preguntá por un plato'
+              listening
+                ? 'Hablá ahora…'
+                : admin
+                  ? rights.report
+                    ? 'Ventas, productos o facturas'
+                    : rights.order
+                      ? 'Pedido con un café para Ana'
+                      : 'Factura de Ana'
+                  : 'Preguntá por un plato'
             }
             disabled={busy}
             onChange={(e) => setInput(e.target.value)}
@@ -274,7 +289,10 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
             <span className="text-xs text-slate-600">30 s máx.</span>
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <p className="text-sm basis-full sm:basis-auto sm:flex-1 min-w-[140px] text-slate-800" role="status">
+            <p
+              className="text-sm basis-full sm:basis-auto sm:flex-1 min-w-[140px] text-slate-800"
+              role="status"
+            >
               {stage === 'local' ? 'Grabando en este dispositivo…' : 'Escuchando…'} Al terminar, hacé una
               pausa o enviá el audio.
             </p>
@@ -333,7 +351,7 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
         </div>
       )}
       <div className="flex flex-wrap gap-1.5">
-        {admin && (
+        {admin && rights.report && (
           <div className="flex items-center gap-1">
             <input
               type="date"
@@ -364,6 +382,30 @@ function InputVoz({ admin = false, query, onResult, onClear, date, setDate }) {
             {x}
           </button>
         ))}
+        {admin &&
+          [
+            ...(rights.order ? [['Armar pedido', 'Creame un pedido con ']] : []),
+            ...(rights.cash ? [['Buscar factura', 'Factura de ']] : []),
+          ].map(([title, text]) => (
+            <button
+              key={title}
+              type="button"
+              disabled={busy}
+              className="text-xs rounded-full border px-3 py-2 text-slate-700 hover:bg-slate-50"
+              onClick={(e) => {
+                setInput(text)
+                setError('')
+                setRetry(null)
+                onClear()
+                e.currentTarget
+                  .closest('.space-y-2')
+                  ?.querySelector('input[type=text], input:not([type])')
+                  ?.focus()
+              }}
+            >
+              {title}
+            </button>
+          ))}
         <input
           type="file"
           accept="audio/*,.wav,.mp3,.m4a,.ogg,.oga,.opus,.webm,.aac"
@@ -457,43 +499,246 @@ function Bars({ title, values, money }) {
     </section>
   )
 }
-export function ReporteVoz({ local }) {
+const positionKey = 'crm.voice.position.v1'
+const bound = (v, max) => Math.min(max, Math.max(0, v))
+function bounds() {
+  const v = window.visualViewport
+  return {
+    w: Math.max(1, (v?.width || window.innerWidth) - 76),
+    h: Math.max(1, (v?.height || window.innerHeight) - 76),
+  }
+}
+export function ReporteVoz({ local, refresh }) {
+  const { user } = useAuth()
+  const rights = voiceRights(user)
+  const [pos, position] = useState(null)
+  const [open, toggle] = useState(false)
+  const floating = useRef(null),
+    mic = useRef(null),
+    gesture = useRef(null),
+    dragged = useRef(false)
+  useEffect(() => {
+    function restore() {
+      const { w, h } = bounds()
+      let saved = null
+      try {
+        saved = JSON.parse(localStorage.getItem(positionKey))
+      } catch {}
+      const ok = Array.isArray(saved) && saved.length === 2 && saved.every(Number.isFinite)
+      position({ x: bound(ok ? saved[0] * w : w - 12, w), y: bound(ok ? saved[1] * h : h - 30, h) })
+    }
+    restore()
+    window.addEventListener('resize', restore)
+    window.visualViewport?.addEventListener('resize', restore)
+    return () => {
+      window.removeEventListener('resize', restore)
+      window.visualViewport?.removeEventListener('resize', restore)
+    }
+  }, [])
+  function move(x, y, persist) {
+    const { w, h } = bounds()
+    const next = { x: bound(x, w), y: bound(y, h) }
+    position(next)
+    if (persist)
+      try {
+        localStorage.setItem(positionKey, JSON.stringify([next.x / w, next.y / h]))
+      } catch {}
+  }
+  function pointer(e, finish) {
+    const start = gesture.current
+    if (!start || start.id !== e.pointerId) return
+    const dx = e.clientX - start.x,
+      dy = e.clientY - start.y
+    if (Math.hypot(dx, dy) > 6) dragged.current = true
+    if (dragged.current) move(start.left + dx, start.top + dy, finish)
+    if (finish) gesture.current = null
+  }
+  function show(e) {
+    if (dragged.current && e.detail !== 0) {
+      dragged.current = false
+      return
+    }
+    dragged.current = false
+    // Conservar el gesto del usuario para el permiso del micrófono en móviles.
+    flushSync(() => toggle(true))
+    mic.current?.focus({ preventScroll: true })
+    mic.current?.click()
+  }
+  function dismiss() {
+    toggle(false)
+    requestAnimationFrame(() => floating.current?.focus({ preventScroll: true }))
+  }
+  if (!pos || (!rights.order && !rights.report && !rights.cash)) return null
+  return createPortal(
+    open ? (
+      <div
+        className="fixed z-50 inset-0 flex items-end justify-center sm:justify-end p-2 sm:p-5 bg-black/20"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) dismiss()
+        }}
+      >
+        <VoicePanel local={local} refresh={refresh} mic={mic} dismiss={dismiss} />
+      </div>
+    ) : (
+      <button
+        type="button"
+        ref={floating}
+        aria-label="Abrir asistente de voz"
+        aria-haspopup="dialog"
+        title="Tocá para hablar · Arrastrá para mover"
+        style={{
+          left: pos.x + 10,
+          top: pos.y + 10,
+          WebkitTouchCallout: 'none',
+          WebkitTapHighlightColor: 'transparent',
+        }}
+        className="fixed z-40 w-14 h-14 flex items-center justify-center touch-none select-none rounded-full bg-orange-600 hover:bg-orange-700 border-2 border-white text-white shadow-lg shadow-orange-950/30 cursor-grab active:cursor-grabbing focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-700"
+        onPointerDown={(e) => {
+          if (!e.isPrimary || e.button !== 0) return
+          dragged.current = false
+          gesture.current = { id: e.pointerId, x: e.clientX, y: e.clientY, left: pos.x, top: pos.y }
+          e.currentTarget.setPointerCapture(e.pointerId)
+        }}
+        onPointerMove={(e) => pointer(e, false)}
+        onPointerUp={(e) => pointer(e, true)}
+        onPointerCancel={() => {
+          gesture.current = null
+          dragged.current = false
+        }}
+        onContextMenu={(e) => e.preventDefault()}
+        onKeyDown={(e) => {
+          const dir = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key]
+          if (!dir) return
+          e.preventDefault()
+          move(pos.x + dir[0] * 24, pos.y + dir[1] * 24, true)
+        }}
+        onClick={show}
+      >
+        <Mic size={25} aria-hidden="true" className="pointer-events-none" />
+      </button>
+    ),
+    document.body,
+  )
+}
+
+function VoicePanel({ local, refresh, mic, dismiss }) {
+  const { user } = useAuth()
+  const rights = voiceRights(user)
   const { formatCurrency } = useCurrency()
   const [data, setData] = useState(null)
   const [date, setDate] = useState(localDay())
   const [view, setView] = useState('ventas')
   async function query(input) {
-    const range = parseReport(input)
-    const result = await salon('report', { local, ...range })
-    setView(range.type)
-    setDate(range.start)
-    return { ...range, ...result }
+    const kind = voiceIntent(input)
+    if (kind === 'order') {
+      if (!rights.order) throw Error('Tu perfil no tiene permiso para tomar pedidos.')
+      const { menu, promos } = await salon('voiceMenu', { local })
+      if (!menu.length) throw Error('No hay productos disponibles en la carta.')
+      const draft = orderDraft(input, menu)
+      if (!rights.cash) draft.method = ''
+      return { kind, draft, input, menu, promos, cash: rights.cash, key: crypto.randomUUID() }
+    }
+    if (kind === 'invoice') {
+      if (!rights.cash) throw Error('Necesitás permiso de caja para consultar facturas.')
+      return { kind, ...(await salon('voiceInvoices', { local, query: input })) }
+    }
+    if (!rights.report)
+      throw Error('Podés pedir un pedido nuevo o consultar las funciones habilitadas para tu perfil.')
+    const range = reportQuery(input)
+    const [result, previous] = await Promise.all([
+      salon('report', { local, ...range }),
+      range.compare ? salon('report', { local, ...range, ...range.compare }) : null,
+    ])
+    return { kind, ...range, ...result, previous }
   }
+  function receive(data) {
+    if (data.kind === 'report') {
+      setView(data.type)
+      setDate(data.start)
+    }
+    setData(data)
+  }
+  if (!rights.order && !rights.report && !rights.cash) return null
+  const close = () => setData(null)
   const fmt = formatCurrency
   return (
-    <section className="scroll-mt-16 p-4 sm:p-5 mb-6 border rounded-xl bg-white shadow-sm text-gray-900">
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h2 className="font-semibold">Reportes por voz</h2>
+    <section
+      role="dialog"
+      aria-modal="true"
+      aria-label="Asistente de voz"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && data?.kind !== 'order') dismiss()
+      }}
+      className="rounded-2xl w-full sm:max-w-[560px] max-h-[min(90dvh,860px)] bg-white overflow-y-auto overscroll-contain text-gray-900 shadow-2xl px-4 sm:px-5 pb-4"
+    >
+      <div className="sticky top-0 bg-white z-10 flex items-center justify-between gap-2 pt-4 pb-3 mb-3 border-b">
+        <div>
+          <h2 className="font-semibold text-lg">Asistente de voz</h2>
+          <span className="text-xs text-slate-500">
+            {[rights.report && 'Reportes', rights.cash && 'Facturas', rights.order && 'Pedidos']
+              .filter(Boolean)
+              .join(' · ')}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={dismiss}
+          aria-label="Cerrar asistente"
+          className="rounded-full p-2.5 bg-slate-100 hover:bg-slate-200"
+        >
+          <X size={18} />
+        </button>
       </div>
       <InputVoz
         admin
+        rights={rights}
+        mic={mic}
         date={date}
         setDate={setDate}
         query={query}
-        onResult={setData}
+        onResult={receive}
         onClear={() => setData(null)}
       />
-      {data && (
+      {data?.kind === 'order' && (
+        <PedidoVoz key={data.key} local={local} data={data} close={close} refresh={refresh} />
+      )}
+      {data?.kind === 'invoice' && <FacturasVoz local={local} data={data} close={close} />}
+      {data?.kind === 'report' && (
         <div className="mt-4 border-t pt-4" aria-live="polite">
           <p className="text-sm font-medium">
             Cobros del {display(data.start)}
             {data.start !== data.end ? ' al ' + display(data.end) : ''} · Hora de Paraguay
           </p>
+          {(data.name || data.method) && (
+            <p className="mt-1 text-xs text-orange-800">
+              {data.name ? 'Cliente · ' + data.name + ' ' : ''}
+              {data.method ? 'Solo ' + data.method.toLowerCase() + ' · sin pagos mixtos' : ''}
+            </p>
+          )}
+          {data.previous && (
+            <div className="grid gap-2 sm:grid-cols-2 rounded-lg bg-orange-50 p-3 mt-3 text-sm">
+              <span>
+                {display(data.compare.start)}
+                {data.compare.start !== data.compare.end ? ' – ' + display(data.compare.end) : ''} ·{' '}
+                <b>{fmt(data.previous.total)}</b>
+              </span>
+              <span>
+                Diferencia en ventas ·{' '}
+                <b>
+                  {data.total > data.previous.total ? '+' : ''}
+                  {fmt(data.total - data.previous.total)}{' '}
+                  {data.previous.total > 0
+                    ? ' (' + ((data.total / data.previous.total - 1) * 100).toFixed(1) + '%)'
+                    : ''}
+                </b>
+              </span>
+            </div>
+          )}
           {!data.tickets ? (
             <p className="mt-3 text-slate-600">Sin cobros registrados en este período.</p>
           ) : (
             <>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 my-4">
+              <div className="grid grid-cols-2 gap-3 my-4">
                 {[
                   ['Ventas netas', fmt(data.total)],
                   ['Pedidos cobrados', data.tickets],
@@ -510,6 +755,7 @@ export function ReporteVoz({ local }) {
                 {[
                   ['ventas', 'Ventas'],
                   ['productos', 'Más vendidos'],
+                  ['clientes', 'Clientes'],
                   ['medios', 'Medios de pago'],
                   ['propinas', 'Propinas'],
                 ].map(([k, v]) => (
@@ -526,7 +772,9 @@ export function ReporteVoz({ local }) {
                   </button>
                 ))}
               </div>
-              {view === 'productos' ? (
+              {view === 'clientes' ? (
+                <Bars title="Ventas por nombre de cliente" values={data.clients} money={fmt} />
+              ) : view === 'productos' ? (
                 <Bars title="Productos por unidades" values={data.products} />
               ) : view === 'medios' ? (
                 <Bars title="Ventas por medio de pago" values={data.methods} money={fmt} />
@@ -537,11 +785,14 @@ export function ReporteVoz({ local }) {
                   money={fmt}
                 />
               ) : (
-                <Bars
-                  title={data.start === data.end ? 'Ventas por hora' : 'Ventas por fecha'}
-                  values={data.periods}
-                  money={fmt}
-                />
+                <div className="grid md:grid-cols-2 gap-6">
+                  <Bars
+                    title={data.start === data.end ? 'Ventas por hora' : 'Ventas por fecha'}
+                    values={data.periods}
+                    money={fmt}
+                  />
+                  <Bars title="Productos por unidades" values={data.products} />
+                </div>
               )}
             </>
           )}
