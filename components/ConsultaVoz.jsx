@@ -3,9 +3,9 @@ import { usePathname, useRouter } from 'next/navigation'
 import { CobrarVoz, VistaGrafico, DetalleCobros, editCharts } from './TableroVoz'
 import { cashQuery, chartQuery, routeFor, canAdvance, statusQuery } from '@/lib/vozTablero.mjs'
 import { createPortal, flushSync } from 'react-dom'
-import { useState, useRef, useEffect } from 'react'
+import { createContext, useContext, useState, useRef, useEffect } from 'react'
 import { Mic, Square, AudioLines, Send, Loader2, ChevronRight, X } from 'lucide-react'
-import { FacturasVoz, PedidoVoz } from './OperacionesVoz'
+import { FacturasVoz } from './OperacionesVoz'
 import { voiceRights, voiceIntent, orderDraft, reportQuery } from '@/lib/accionesVoz.mjs'
 import { useAuth } from '@/contexts/AuthContext'
 import { salon } from '@/lib/salon.mjs'
@@ -643,6 +643,24 @@ export function ReporteVoz({ local, refresh, equipo }) {
   )
 }
 
+// El dictado viaja solo en memoria hasta que Pedidos lo toma, incluso desde otra pantalla.
+const PedidoDictado = createContext(null)
+export const usePedidoDictado = () => useContext(PedidoDictado)
+export function PedidoDictadoProvider({ children }) {
+  const [pending, setPending] = useState(null)
+  const { user, restaurant } = useAuth()
+  useEffect(() => {
+    if (!pending) return
+    if (pending.userId !== user?.id || pending.local !== restaurant?.id) {
+      setPending(null)
+      return
+    }
+    const timer = setTimeout(() => setPending(null), 60000)
+    return () => clearTimeout(timer)
+  }, [pending, user?.id, restaurant?.id])
+  return <PedidoDictado.Provider value={{ pending, setPending }}>{children}</PedidoDictado.Provider>
+}
+
 function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
   const { user } = useAuth()
   const rights = voiceRights(user)
@@ -651,6 +669,8 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
   const [date, setDate] = useState(localDay())
   const [view, setView] = useState('ventas')
   const router = useRouter()
+  const pathname = usePathname()
+  const { setPending } = usePedidoDictado()
   async function query(input) {
     const path = routeFor(input)
     if (path) {
@@ -683,7 +703,7 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
     }
     if (kind === 'invoice') {
       if (!rights.cash) throw Error('Necesitás permiso de caja para consultar facturas.')
-      return { kind, ...(await salon('voiceInvoices', { local, query: input })) }
+      return { kind, input, ...(await salon('voiceInvoices', { local, query: input })) }
     }
     if (!rights.report)
       throw Error('Podés pedir un pedido nuevo o consultar las funciones habilitadas para tu perfil.')
@@ -697,6 +717,12 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
     return { kind, ...range, ...result, previous }
   }
   function receive(data) {
+    if (data.kind === 'order') {
+      setPending({ ...data, local, userId: user.id })
+      dismiss()
+      if (pathname !== '/pedidos') router.push('/pedidos')
+      return
+    }
     if (data.kind === 'route') {
       dismiss()
       router.push(data.path)
@@ -802,10 +828,7 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
       )}
       {data?.kind === 'cash' && <CobrarVoz data={data} dismiss={dismiss} refresh={refresh} />}
       {data?.kind === 'chart' && <VistaGrafico local={local} user={user} data={data} />}
-      {data?.kind === 'order' && (
-        <PedidoVoz key={data.key} local={local} data={data} close={close} refresh={refresh} />
-      )}
-      {data?.kind === 'invoice' && <FacturasVoz local={local} data={data} close={close} />}
+      {data?.kind === 'invoice' && <FacturasVoz key={data.input} local={local} data={data} close={close} />}
       {data?.kind === 'report' && (
         <div className="mt-4 border-t pt-4" aria-live="polite">
           <p className="text-sm font-medium">

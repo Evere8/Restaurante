@@ -1,5 +1,8 @@
 'use client'
-import {ReporteVoz} from '@/components/ConsultaVoz'
+import { ReporteVoz, usePedidoDictado } from '@/components/ConsultaVoz'
+import { ConfirmarPedidoVoz } from '@/components/OperacionesVoz'
+import { clean, quote, choices, voiceRights } from '@/lib/accionesVoz.mjs'
+import { methods } from '@/lib/salon.mjs'
 import {AvisosSalon} from '@/components/AtencionMesa'
 
 import { useEffect, useState, useRef } from 'react'
@@ -16,7 +19,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
 import { Switch } from '@/components/ui/switch'
@@ -48,6 +51,12 @@ export default function PedidosPage() {
   const [products, setProducts] = useState([])
   const [selectedCategory, setSelectedCategory] = useState(null)
   const [cart, setCart] = useState([])
+  const { pending, setPending } = usePedidoDictado()
+  const [voice, setVoice] = useState(null)
+  const [review, setReview] = useState(null)
+  const [showCart, setShowCart] = useState(false)
+  const [unresolved, setUnresolved] = useState([])
+  const consumed = useRef(null)
   const [searchTerm, setSearchTerm] = useState('')
   const [searchEnProceso, setSearchEnProceso] = useState('')
   const [searchEntregados, setSearchEntregados] = useState('')
@@ -198,10 +207,10 @@ export default function PedidosPage() {
   }
 
   // Obtener promoción activa para un producto
-  const getProductPromotion = (productId) => {
-    for (const promo of promotions) {
+  const getProductPromotion = (productId, source = voice?.promos) => {
+    for (const promo of source || promotions) {
       const hasProduct = promo.promocion_items?.some(pi => pi.menu_item_id === productId)
-      if (hasProduct && promo.activa) {
+      if (hasProduct && (source || promo.activa)) {
         return promo
       }
     }
@@ -209,8 +218,8 @@ export default function PedidosPage() {
   }
 
   // Calcular precio con descuento
-  const getDiscountedPrice = (product) => {
-    const promo = getProductPromotion(product.id)
+  const getDiscountedPrice = (product, source) => {
+    const promo = getProductPromotion(product.id, source)
     if (!promo) return null
 
     if (promo.tipo_descuento === 'porcentaje') {
@@ -336,8 +345,11 @@ export default function PedidosPage() {
 
   // Funciones para Cuentas Separadas
   const iniciarCuentasSeparadas = () => {
-    setCuentasSeparadas(true)
-    setGrupoMesaId(crypto.randomUUID())
+    if (voice && (unresolved.length || voice.draft.method || voice.draft.estado !== 'NUEVO')) {
+      toast.info('Para separar cuentas, revisá los productos y elegí Nuevo y Pendiente de cobro.')
+      return
+    }
+    setNuevoNombreCuenta(orderForm.customer_nombre)
     setNombreCuentaDialog(true)
   }
 
@@ -354,9 +366,14 @@ export default function PedidosPage() {
 
     const nuevaCuenta = {
       nombre: nuevoNombreCuenta.trim(),
-      productos: []
+      productos: cuentas.length ? [] : [...cart]
     }
 
+    if (!cuentas.length) {
+      setCuentasSeparadas(true)
+      setGrupoMesaId(crypto.randomUUID())
+      setCart([])
+    }
     setCuentas([...cuentas, nuevaCuenta])
     setCuentaActiva(cuentas.length) // Activar la nueva cuenta
     setNombreCuentaDialog(false)
@@ -383,13 +400,17 @@ export default function PedidosPage() {
     setCuentas([])
     setCuentaActiva(0)
     setGrupoMesaId(null)
-    setCart([])
+    const combined = new Map()
+    for (const item of cuentas.flatMap(c => c.productos)) {
+      const prev = combined.get(item.id)
+      combined.set(item.id, { ...item, cantidad: item.cantidad + (prev?.cantidad || 0),
+        para_llevar: item.para_llevar || !!prev?.para_llevar })
+    }
+    setCart([...combined.values()])
   }
 
-  const addToCart = (product) => {
-    // Verificar si el producto tiene promoción
-    const promoInfo = getDiscountedPrice(product)
-    const productToAdd = {
+  const cartProduct = (product, promoInfo) => {
+    return {
       ...product,
       precio_original: parseFloat(product.precio_base),
       precio_base: promoInfo ? promoInfo.precioFinal : parseFloat(product.precio_base),
@@ -399,7 +420,11 @@ export default function PedidosPage() {
       promo_nombre: promoInfo?.nombrePromo || null,
       para_llevar: false
     }
+  }
 
+  const addToCart = (product, quantity = 1) => {
+    const promoInfo = getDiscountedPrice(product)
+    const productToAdd = cartProduct(product, promoInfo)
     if (cuentasSeparadas && cuentas.length > 0) {
       // Modo cuentas separadas: agregar a la cuenta activa
       const nuevasCuentas = [...cuentas]
@@ -409,11 +434,11 @@ export default function PedidosPage() {
       if (existingItem) {
         cuentaActual.productos = cuentaActual.productos.map(item =>
           item.id === product.id
-            ? { ...item, cantidad: item.cantidad + 1 }
+            ? { ...item, cantidad: item.cantidad + quantity }
             : item
         )
       } else {
-        cuentaActual.productos.push({ ...productToAdd, cantidad: 1 })
+        cuentaActual.productos.push({ ...productToAdd, cantidad: quantity })
       }
 
       setCuentas(nuevasCuentas)
@@ -425,11 +450,11 @@ export default function PedidosPage() {
       if (existingItem) {
         setCart(cart.map(item =>
           item.id === product.id
-            ? { ...item, cantidad: item.cantidad + 1 }
+            ? { ...item, cantidad: item.cantidad + quantity }
             : item
         ))
       } else {
-        setCart([...cart, { ...productToAdd, cantidad: 1 }])
+        setCart([...cart, { ...productToAdd, cantidad: quantity }])
       }
       const promoMsg = promoInfo ? ` (${promoInfo.descuento}% OFF)` : ''
       toast.success(`${product.nombre}${promoMsg} agregado al carrito`)
@@ -917,6 +942,12 @@ export default function PedidosPage() {
   }
 
   const resetForm = () => {
+    setVoice(null)
+    setReview(null)
+    setUnresolved([])
+    setSearchTerm('')
+    setSelectedCategory(null)
+    setShowCart(false)
     setCart([])
     setCuentasSeparadas(false)
     setCuentas([])
@@ -934,9 +965,67 @@ export default function PedidosPage() {
     setEditingOrder(null)
   }
 
-  const openCreateDialog = () => {
+  const openCreateDialog = (dictation = null) => {
     resetForm()
+    if (dictation) {
+      const { draft, menu, promos } = dictation
+      const items = new Map()
+      const missing = []
+      for (const line of draft.lines) {
+        const product = menu.find(p => p.id === line.id)
+        if (!product) {
+          missing.push(line)
+          continue
+        }
+        items.set(product.id, {
+          ...cartProduct(product, getDiscountedPrice(product, promos)),
+          cantidad: (items.get(product.id)?.cantidad || 0) + line.cantidad
+        })
+      }
+      setCart([...items.values()])
+      setUnresolved(missing)
+      setVoice(dictation)
+      setShowCart(!!draft.lines.length)
+      setOrderForm(form => ({
+        ...form, tipo: draft.tipo || 'SALA', mesa: draft.mesa, customer_nombre: draft.name
+      }))
+    }
     setCreateDialogOpen(true)
+  }
+
+  useEffect(() => {
+    if (authLoading || !pending || !restaurant || !user) return
+    setPending(null)
+    if (pending.key === consumed.current || pending.userId !== user.id ||
+        pending.local !== restaurant.id || !voiceRights(user).order) return
+    consumed.current = pending.key
+    openCreateDialog(pending)
+  }, [pending, authLoading, restaurant?.id, user?.id, setPending])
+
+  useEffect(() => {
+    if (voice && (user?.id !== voice.userId || restaurant?.id !== voice.local || !voiceRights(user).order)) {
+      setCreateDialogOpen(false)
+      resetForm()
+    }
+  }, [voice, user, restaurant?.id])
+
+  const changeVoice = patch => setVoice(v => ({ ...v, draft: { ...v.draft, ...patch } }))
+  const resolveLine = (i, product) => {
+    if (product) addToCart(product, unresolved[i].cantidad)
+    setUnresolved(unresolved.filter((_, j) => i !== j))
+  }
+  const reviewOrder = () => {
+    if (voiceWarning) return toast.error(voiceWarning)
+    if (orderForm.customer_nombre.trim().length > 80) return toast.error('El nombre admite hasta 80 caracteres.')
+    if (orderForm.tipo === 'SALA' && !orderForm.mesa.trim()) return toast.error('Falta el número de mesa.')
+    if (orderForm.tipo !== 'SALA' && !orderForm.customer_nombre.trim()) return toast.error('Falta el nombre del cliente.')
+    setReview({
+      ...voice, draft: {
+        ...voice.draft, name: orderForm.customer_nombre.trim(), tipo: orderForm.tipo,
+        mesa: orderForm.tipo === 'SALA' ? orderForm.mesa.trim() : '',
+        note: orderForm.nota_cocina.trim(), lines: voiceLines
+      }
+    })
   }
 
   // Función para abrir dialog de agregar más items a pedido entregado
@@ -1011,13 +1100,25 @@ export default function PedidosPage() {
     return <div className="flex items-center justify-center min-h-screen">Cargando...</div>
   }
 
-  const filteredProducts = products.filter(p => {
-    // Si hay búsqueda, mostrar resultados sin importar categoría
-    if (searchTerm) {
-      return p.nombre.toLowerCase().includes(searchTerm.toLowerCase())
+  const voiceLines = voice && !cuentasSeparadas
+    ? cart.map(({ id, cantidad, para_llevar }) => ({ id, cantidad, para_llevar: !!para_llevar }))
+    : []
+  let priced, voiceWarning
+  if (voiceLines.length) {
+    try {
+      priced = quote(voiceLines, voice.menu, voice.promos)
+    } catch (e) {
+      voiceWarning = e.message
     }
-    // Si no hay categoría seleccionada, no mostrar productos (excepto si busca)
-    if (!selectedCategory) return false
+  }
+  if (unresolved.length) voiceWarning = 'Elegí o descartá los productos pendientes antes de continuar.'
+  const term = clean(searchTerm)
+  const filteredProducts = (voice?.menu || products).filter(p => {
+    // Si hay búsqueda, mostrar resultados sin importar categoría
+    if (term) {
+      return clean(p.nombre).includes(term)
+    }
+    if (!selectedCategory) return createDialogOpen
     return p.category_id === selectedCategory
   })
 
@@ -1066,7 +1167,7 @@ export default function PedidosPage() {
             <Button
               className="h-11 px-5 text-base hover:opacity-90"
               style={{ backgroundColor: themeColors.secondary }}
-              onClick={openCreateDialog}
+              onClick={() => openCreateDialog()}
             >
               <Plus className="mr-2 h-4 w-4" /> Nuevo Pedido
             </Button>
@@ -1327,28 +1428,52 @@ export default function PedidosPage() {
         </div>
 
         {/* Dialog Crear Pedido */}
-        <Dialog open={createDialogOpen} onOpenChange={(open) => {
+        {review && voice?.local === restaurant?.id && voice?.userId === user.id && (
+          <ConfirmarPedidoVoz
+            key={review.key}
+            data={review}
+            local={restaurant.id}
+            edit={() => setReview(null)}
+            close={() => { setCreateDialogOpen(false); resetForm() }}
+            refresh={loadOrders}
+          />
+        )}
+        <Dialog open={createDialogOpen && !review} onOpenChange={(open) => {
           setCreateDialogOpen(open)
           if (!open) resetForm()
         }}>
-          <DialogContent className="max-w-6xl w-full max-h-[95vh] sm:max-h-[90vh] p-0 flex flex-col">
+          <DialogContent onOpenAutoFocus={(e) => { if (voice || window.innerWidth < 1024) e.preventDefault() }}
+            onInteractOutside={(e) => { if (voice) e.preventDefault() }}
+            className="max-w-6xl w-full h-[94dvh] lg:h-[90dvh] p-0 flex flex-col gap-0 overflow-hidden">
             <DialogHeader className="px-4 sm:px-6 pt-4 sm:pt-6 pb-3 border-b shrink-0">
               <DialogTitle>Nuevo Pedido</DialogTitle>
+              <DialogDescription className="sr-only">Agregá productos y revisá el carrito antes de enviar a cocina.</DialogDescription>
+              {voice && (
+                <p className="text-xs text-slate-600 text-left pr-5 line-clamp-2" title={voice.input}>
+                  <b className="text-orange-700">Borrador de voz · Sin enviar</b> {voice.input}
+                </p>
+              )}
+              <div className="grid grid-cols-2 gap-2 lg:hidden pt-2">
+                <Button variant={showCart ? 'outline' : 'default'} onClick={() => setShowCart(false)}>Productos</Button>
+                <Button variant={showCart ? 'default' : 'outline'} onClick={() => setShowCart(true)}>
+                  Carrito ({getCurrentCartItems().reduce((n, i) => n + i.cantidad, 0)}){unresolved.length ? ' · Revisar' : ''}
+                </Button>
+              </div>
             </DialogHeader>
 
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 overflow-y-scroll p-4 sm:p-6" style={{WebkitOverflowScrolling: 'touch', overscrollBehavior: 'contain'}}>
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 min-h-0 flex-1 overflow-hidden p-4 sm:p-6" style={{WebkitOverflowScrolling: 'touch', overscrollBehavior: 'contain'}}>
               {/* Productos */}
-              <div className="lg:col-span-2 space-y-4">
+              <div className={`lg:col-span-2 min-w-0 overflow-y-auto lg:block ${showCart ? 'hidden' : ''}`}>
                 <div className="space-y-3">
-                  <div className="flex space-x-2">
+                  <div className="sticky top-0 z-10 bg-background pb-2 flex gap-2">
                     <Input
                       placeholder="Buscar producto..."
                       value={searchTerm}
                       onChange={(e) => setSearchTerm(e.target.value)}
-                      className="flex-1"
+                      className="flex-1 min-w-0"
                     />
-                    <Select value={selectedCategory || 'all'} onValueChange={(val) => setSelectedCategory(val === 'all' ? null : val)}>
-                      <SelectTrigger className="w-[200px]">
+                    <Select value={selectedCategory || 'all'} onValueChange={(val) => { setSelectedCategory(val === 'all' ? null : val); setSearchTerm('') }}>
+                      <SelectTrigger className="w-2/5 sm:w-[200px]">
                         <SelectValue placeholder="Categoría" />
                       </SelectTrigger>
                       <SelectContent>
@@ -1361,19 +1486,20 @@ export default function PedidosPage() {
                   </div>
 
                   <div className="grid grid-cols-2 gap-2">
+                    {!filteredProducts.length && <p className="col-span-2 text-sm text-slate-500">Sin productos para mostrar.</p>}
                     {filteredProducts.map(product => {
                       const promoInfo = getDiscountedPrice(product)
                       return (
-                        <Card key={product.id} className={`cursor-pointer hover:shadow-md transition-shadow ${promoInfo ? 'border-green-300 bg-green-50/30' : ''}`} onClick={() => addToCart(product)}>
+                        <Card key={product.id} role="button" tabIndex={0} aria-label={`Agregar ${product.nombre}`} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); addToCart(product) } }} className={`cursor-pointer break-words min-w-0 hover:shadow-md transition-shadow ${promoInfo ? 'border-green-300 bg-green-50/30' : ''}`} onClick={() => addToCart(product)}>
                           <CardContent className="p-3">
                             <div className="flex items-start justify-between">
-                              <div className="flex-1">
+                              <div className="flex-1 min-w-0">
                                 <h4 className="font-semibold text-sm">{product.nombre}</h4>
                                 {promoInfo ? (
                                   <div className="mt-1">
                                     <span className="text-xs text-gray-400 line-through mr-2">{formatCurrency(promoInfo.precioOriginal)}</span>
                                     <span className="text-lg font-bold text-green-600">{formatCurrency(promoInfo.precioFinal)}</span>
-                                    <span className="ml-1 text-xs bg-green-500 text-white px-1.5 py-0.5 rounded">-{promoInfo.descuento}%</span>
+                                    <span className="ml-1 text-xs bg-green-500 text-white px-1.5 py-0.5 rounded">{promoInfo.tipo === '2x1' ? '2x1' : `-${promoInfo.descuento}%`}</span>
                                   </div>
                                 ) : (
                                   <p className="text-lg font-bold text-orange-600 mt-1">{formatCurrency(product.precio_base)}</p>
@@ -1390,9 +1516,9 @@ export default function PedidosPage() {
               </div>
 
               {/* Carrito */}
-              <div className="lg:border-l lg:pl-4 flex flex-col mt-4 lg:mt-0">
+              <div className={`lg:border-l lg:pl-4 min-w-0 overflow-y-auto pr-1 lg:block ${showCart ? '' : 'hidden'}`}>
                 {/* Header del carrito con botón de cuentas separadas */}
-                <div className="flex items-center justify-between mb-3">
+                <div className="flex flex-wrap gap-2 items-center justify-between mb-3">
                   <h3 className="font-bold text-lg flex items-center">
                     <ShoppingCart className="mr-2 h-5 w-5" />
                     {cuentasSeparadas ? 'Cuentas Separadas' : `Carrito (${cart.length})`}
@@ -1461,6 +1587,23 @@ export default function PedidosPage() {
                   </div>
                 )}
 
+                {unresolved.map((line, i) => {
+                  const candidates = choices(line.term, voice.menu)
+                  const options = candidates.length ? candidates.map(c => voice.menu.find(p => p.id === c.id)) : voice.menu
+                  return (
+                    <div key={i} className="mb-2 p-2 rounded-lg bg-amber-50 border border-amber-200 text-sm text-amber-950">
+                      <div className="flex items-center justify-between gap-2">
+                        <b>{line.cantidad} × {line.term || 'Sin identificar'}</b>
+                        <button className="underline py-1" onClick={() => resolveLine(i)}>Descartar</button>
+                      </div>
+                      <select className="mt-1 w-full rounded-md p-2 border bg-white" aria-label={`Elegir ${line.term}`}
+                        value="" onChange={e => resolveLine(i, voice.menu.find(p => p.id === e.target.value))}>
+                        <option disabled value="">Elegí el producto</option>
+                        {options.map(p => <option value={p.id} key={p.id}>{p.nombre} · {formatCurrency(p.precio_base)}</option>)}
+                      </select>
+                    </div>
+                  )
+                })}
                 {/* Lista de productos del carrito actual */}
                 <div className="space-y-2 mb-4 max-h-[200px] overflow-y-auto">
                   {getCurrentCartItems().map(item => (
@@ -1473,21 +1616,21 @@ export default function PedidosPage() {
                           )}
                           {item.tiene_promo && (
                             <span className="ml-2 text-xs bg-green-100 text-green-700 px-1.5 py-0.5 rounded">
-                              -{item.promo_descuento}%
+                              {item.promo_tipo === '2x1' ? '2x1' : `-${item.promo_descuento}%`}
                             </span>
                           )}
                         </div>
-                        <button onClick={() => removeFromCart(item.id)} className="text-red-500">
+                        <button onClick={() => removeFromCart(item.id)} aria-label={`Quitar ${item.nombre}`} className="text-red-500">
                           <Trash2 className="h-4 w-4" />
                         </button>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center space-x-2">
-                          <Button size="sm" variant="outline" onClick={() => updateCartQuantity(item.id, -1)}>
+                          <Button size="sm" variant="outline" aria-label={`Restar ${item.nombre}`} onClick={() => updateCartQuantity(item.id, -1)}>
                             <Minus className="h-3 w-3" />
                           </Button>
                           <span className="font-bold w-8 text-center">{item.cantidad}</span>
-                          <Button size="sm" variant="outline" onClick={() => updateCartQuantity(item.id, 1)}>
+                          <Button size="sm" variant="outline" aria-label={`Sumar ${item.nombre}`} onClick={() => updateCartQuantity(item.id, 1)}>
                             <Plus className="h-3 w-3" />
                           </Button>
                         </div>
@@ -1498,14 +1641,16 @@ export default function PedidosPage() {
                             </span>
                           )}
                           <span className="font-bold" style={{ color: item.tiene_promo ? '#16a34a' : themeColors.secondary }}>
-                            {formatCurrency(parseFloat(item.precio_base) * item.cantidad)}
+                            {formatCurrency(priced
+                              ? priced.items.filter(p => p.id === item.id).reduce((n, p) => n + p.precio * p.cantidad, 0)
+                              : parseFloat(item.precio_base) * item.cantidad)}
                           </span>
                         </div>
                         <Button
                           size="sm"
                           variant={isTakeawayItem(item) ? 'default' : 'outline'}
                           className={isTakeawayItem(item) ? 'bg-amber-500 hover:bg-amber-600 text-white' : 'border-amber-300 text-amber-700 hover:bg-amber-50'}
-                          onClick={() => toggleCartItemTakeaway(item.id)}
+                          aria-pressed={isTakeawayItem(item)} onClick={() => toggleCartItemTakeaway(item.id)}
                         >
                           Para llevar
                         </Button>
@@ -1537,12 +1682,12 @@ export default function PedidosPage() {
                   {orderForm.tipo === 'SALA' && (
                     <div className="space-y-2">
                       <Label>Mesa *</Label>
-                      <Input value={orderForm.mesa} onChange={(e) => setOrderForm({...orderForm, mesa: e.target.value})} placeholder="Ej: 5" />
+                      <Input maxLength={voice ? 32 : undefined} value={orderForm.mesa} onChange={(e) => setOrderForm({...orderForm, mesa: e.target.value})} placeholder="Ej: 5" />
                     </div>
                   )}
 
                   <div className="space-y-2">
-                    <Label>Cliente (opcional)</Label>
+                    <Label>{voice && orderForm.tipo !== 'SALA' ? 'Cliente *' : 'Cliente (opcional)'}</Label>
                     <CustomerSearchInput
                       restaurantId={restaurant?.id}
                       value={orderForm.customer_nombre}
@@ -1558,18 +1703,31 @@ export default function PedidosPage() {
 
                   <div className="space-y-2">
                     <Label>Notas para cocina</Label>
-                    <Textarea value={orderForm.nota_cocina} onChange={(e) => setOrderForm({...orderForm, nota_cocina: e.target.value})} rows={2} />
+                    <Textarea maxLength={voice ? 180 : undefined} value={orderForm.nota_cocina} onChange={(e) => setOrderForm({...orderForm, nota_cocina: e.target.value})} rows={2} />
                   </div>
 
-                  <div className="p-3 rounded-lg" style={{ backgroundColor: `${themeColors.secondary}15` }}>
-                    <div className="flex justify-between items-center">
-                      <span className="font-bold text-lg">TOTAL:</span>
-                      <span className="font-bold text-2xl" style={{ color: themeColors.secondary }}>
-                        {formatCurrency(cuentasSeparadas ? calculateTotalGeneral() : calculateTotal())}
-                      </span>
+                  {voice && !cuentasSeparadas && (
+                    <div className="space-y-2 text-sm">
+                      <label className="block font-medium">Estado inicial
+                        <select className="mt-1 block w-full rounded-md border p-2 bg-background"
+                          value={voice.draft.estado} onChange={e => changeVoice({ estado: e.target.value })}>
+                          <option value="NUEVO">Nuevo</option>
+                          <option value="PREPARANDO">En preparación</option>
+                        </select>
+                      </label>
+                      {voice.cash ? (
+                        <label className="block font-medium">Pago
+                          <select className="mt-1 block w-full rounded-md border p-2 bg-background"
+                            value={voice.draft.method} onChange={e => changeVoice({ method: e.target.value, unclear: false })}>
+                            <option value="">Pendiente de cobro</option>
+                            {Object.entries(methods).map(([k, v]) => <option value={k} key={k}>Ya pagó · {v}</option>)}
+                          </select>
+                        </label>
+                      ) : <p>Solo caja puede registrar el pago.</p>}
+                      {voice.cash && voice.draft.unclear && <p className="text-amber-800">Revisá el medio de pago.</p>}
+                      {voiceWarning && <p role="alert" className="text-amber-800">{voiceWarning}</p>}
                     </div>
-                  </div>
-
+                  )}
                   {/* Resumen de cuentas separadas */}
                   {cuentasSeparadas && cuentas.length > 0 && (
                     <div className="bg-blue-50 p-3 rounded-lg mb-3">
@@ -1588,18 +1746,27 @@ export default function PedidosPage() {
                       </div>
                     </div>
                   )}
-
-                  <Button
-                    className="w-full hover:opacity-90"
-                    style={{ backgroundColor: themeColors.secondary }}
-                    onClick={handleCreateOrder}
-                    disabled={cuentasSeparadas ? !cuentas.some(c => c.productos.length > 0) : cart.length === 0}
-                  >
-                    {cuentasSeparadas
-                      ? `Crear ${cuentas.filter(c => c.productos.length > 0).length} Pedidos Separados`
-                      : 'Crear Pedido'
-                    }
-                  </Button>
+                  <div className="sticky bottom-0 space-y-2 bg-background pt-2 pb-1 border-t">
+                    <div className="py-1.5 px-2 rounded-lg" style={{ backgroundColor: `${themeColors.secondary}15` }}>
+                      <div className="flex justify-between items-center">
+                        <span className="font-bold text-lg">TOTAL:</span>
+                        <span className="font-bold text-xl" style={{ color: themeColors.secondary }}>
+                          {formatCurrency(cuentasSeparadas ? calculateTotalGeneral() : priced?.total ?? calculateTotal())}
+                        </span>
+                      </div>
+                    </div>
+                    <Button
+                      className="w-full hover:opacity-90"
+                      style={{ backgroundColor: themeColors.secondary }}
+                      onClick={voice && !cuentasSeparadas ? reviewOrder : handleCreateOrder}
+                      disabled={cuentasSeparadas ? !cuentas.some(c => c.productos.length > 0) : cart.length === 0 || !!voiceWarning}
+                    >
+                      {cuentasSeparadas
+                        ? `Crear ${cuentas.filter(c => c.productos.length > 0).length} Pedidos Separados`
+                        : voice ? 'Revisar total' : 'Crear Pedido'
+                      }
+                    </Button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1967,7 +2134,7 @@ export default function PedidosPage() {
             <div className="space-y-4 py-4">
               <p className="text-sm text-gray-600">
                 {cuentas.length === 0
-                  ? 'Ingresa el nombre de la primera persona para crear cuentas separadas.'
+                  ? 'Los productos del carrito irán a esta primera cuenta. Las cuentas se crean como pedidos nuevos, pendientes de cobro.'
                   : 'Ingresa el nombre de la persona para agregar otra cuenta.'}
               </p>
               <div className="space-y-2">

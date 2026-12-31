@@ -97,7 +97,11 @@ test('Búsqueda de comprobantes por nombre, sin elegir una persona automáticame
     { start: '2026-12-30', end: '2026-12-30', name: 'sofia ruiz' },
   )
   assert.equal(invoiceQuery('reimprimí la factura de Juan Pérez', now).start, '2026-10-31')
-  assert.throws(() => invoiceQuery('factura de Carlos del 5 de mayo', now))
+  assert.deepEqual(invoiceQuery('factura de Carlos del 5 de mayo', now), {
+    name: 'carlos',
+    start: '2026-05-05',
+    end: '2026-05-05',
+  })
   const row = { customers: { nombre: 'Juan Pérez' } }
   assert.ok(matchName(row, 'juan perez'))
   assert.ok(!matchName(row, 'juan peres'))
@@ -126,4 +130,57 @@ test('Filtros, top y comparaciones en hora de Paraguay', () => {
     ).length,
     1,
   )
+})
+
+test('Facturas por mes, nombres repetidos, año, mes antes o después del cliente', () => {
+  const now = new Date('2026-12-31T14:00:00Z')
+  const october = { name: 'lucia ceballos', start: '2026-10-01', end: '2026-10-31' }
+  for (const q of [
+    'Mostrame todas las facturas del mes de octubre de Lucía Ceballos',
+    'Muéstrame las facturas de Lucía Lucía Ceballos en el mes de octubre',
+    'Quiero que me muestres todas las facturas de Lucía Ceballos correspondientes a octubre de 2026',
+    'Pasame las facturas de octubre del 2026 de Lucía Ceballos',
+  ]) {
+    assert.equal(voiceIntent(q), 'invoice')
+    assert.deepEqual(invoiceQuery(q, now), october)
+  }
+  const transcribed = invoiceQuery('Las facturas de Lucía Lucía Zeballos en el mes de octubre', now)
+  assert.deepEqual(transcribed, { ...october, name: 'lucia zeballos' })
+  const person = { factura_nombre: 'Lucía Ceballos' }
+  assert.ok(!matchName(person, transcribed.name))
+  assert.ok(matchName(person, transcribed.name, true))
+  assert.ok(!matchName({ customer_nombre: 'Mario Ceballos' }, transcribed.name, true))
+  assert.deepEqual(invoiceQuery('facturas de octubre de Lucía Ceballos', new Date('2027-01-03T15:00Z')), october)
+  assert.deepEqual(invoiceQuery('Facturas del mes de febrero de 2024', now), {
+    name: '',
+    start: '2024-02-01',
+    end: '2024-02-29',
+  })
+  assert.throws(() => invoiceQuery('Facturas del 31 de febrero de 2026', now))
+})
+test('Una mesa dictada en plural no se usa como nombre del cliente', () => {
+  const text = 'Crear un pedido con un café con leche para las mesas dos'
+  const d = orderDraft(text, menu)
+  assert.equal(voiceIntent(text), 'order')
+  assert.equal(d.mesa, '2')
+  assert.equal(d.name, '')
+  assert.equal(d.tipo, 'SALA')
+  assert.equal(d.lines[0].id, menu[0].id)
+  assert.equal(orderDraft('Pedido con una marmolada para Lucía de la mesa 2', menu).name, 'Lucía')
+  assert.equal(orderDraft('Pedido con una marmolada para las mesas dos y tres', menu).mesa, '')
+  for (const q of ['agregar un pedido', 'nuevo pedido', 'creame un pedido para la mesa 4']) {
+    assert.equal(voiceIntent(q), 'order')
+    assert.deepEqual(orderDraft(q, menu).lines, [])
+  }
+  assert.throws(() => quote([], menu, []))
+})
+test('Un producto agregado manualmente conserva para llevar y el total con promoción', () => {
+  const lines = orderDraft('pedido con un café con leche', menu).lines
+  lines.push({ id: menu[1].id, cantidad: 2, para_llevar: true })
+  const result = quote(lines, menu, [
+    { tipo_descuento: '2x1', promocion_items: [{ menu_item_id: menu[1].id }] },
+  ])
+  assert.equal(result.total, 22000)
+  assert.ok(result.items.slice(1).every((x) => x.nombre.startsWith('🥡 PARA LLEVAR - ')))
+  assert.equal(result.items[0].nombre, 'Café con leche')
 })
