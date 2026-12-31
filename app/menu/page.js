@@ -928,11 +928,12 @@ export default function MenuPage() {
               {filteredProducts.map(product => (
                 <Card key={product.id} className="overflow-hidden">
                   {(product.img_url?.trim() || fotoCarta(restaurant.id, product.nombre)) && (
-                    <div className="w-full h-40 bg-gray-100 rounded-t-lg overflow-hidden flex items-center justify-center">
+                    <div className="relative w-full h-40 bg-gray-100 rounded-t-lg overflow-hidden flex items-center justify-center">
+                      {!product.img_url?.trim() && <span className="absolute bottom-1 right-1 text-[11px] text-white px-2 py-1 bg-black/70 rounded-md">Imagen meramente ilustrativa</span>}
                       <img
                         src={product.img_url?.trim() || fotoCarta(restaurant.id, product.nombre)}
                         loading="lazy" decoding="async"
-                        title={product.img_url?.trim()?product.nombre:'Imagen ilustrativa · Podés reemplazarla al editar el producto'}
+                        title={product.img_url?.trim()?product.nombre:'Imagen meramente ilustrativa · Podés reemplazarla al editar el producto'}
                         alt={product.nombre}
                         className="w-full h-full object-cover"
                         onError={(e) => {

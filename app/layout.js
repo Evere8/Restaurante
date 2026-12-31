@@ -1,3 +1,4 @@
+import { VozOtrasPantallas } from '@/components/ConsultaVoz'
 import { Inter } from 'next/font/google'
 import './globals.css'
 import { AuthProvider } from '@/contexts/AuthContext'
@@ -22,6 +23,7 @@ export default function RootLayout({ children }) {
             <ThemeProvider>
               <NotificationSoundProvider>
                 {children}
+                <VozOtrasPantallas />
                 <Toaster position="top-right" richColors />
               </NotificationSoundProvider>
             </ThemeProvider>

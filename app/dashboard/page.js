@@ -1,4 +1,5 @@
 'use client'
+import { MisGraficos } from '@/components/TableroVoz'
 import {ReporteVoz} from '@/components/ConsultaVoz'
 import {interval,localDay,move} from '@/lib/voz.mjs'
 
@@ -237,7 +238,9 @@ export default function DashboardPage() {
           <p className="text-gray-600">Resumen general del restaurante</p>
         </div>
 
-        {restaurant?.id && <ReporteVoz local={restaurant.id}/>}
+        {restaurant?.id && <ReporteVoz local={restaurant.id} refresh={loadDashboardData}/>}
+
+        {restaurant?.id && <MisGraficos local={restaurant.id} user={user} />}
 
         {/* KPIs */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4 mb-6">
