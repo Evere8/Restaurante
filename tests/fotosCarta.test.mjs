@@ -4,9 +4,9 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { fotoCarta, localCafe } from '../lib/fotosCarta.mjs'
 test('Las imágenes de referencia solo se asignan a la carta de CoffeeeVip', () => {
   assert.equal(fotoCarta('otro', 'Torta marmolada'), null)
-  assert.equal(fotoCarta(localCafe, 'Mbejú 4 Quesos'), '/carta/mbeju.webp')
-  assert.equal(fotoCarta(localCafe, 'Mandi´O Chyryry'), '/carta/mandy.webp')
-  assert.equal(fotoCarta(localCafe, 'Torta de naranja con almendras'), '/carta/torta.webp')
+  assert.equal(fotoCarta(localCafe, 'Mbejú 4 Quesos'), '/carta/py009.webp')
+  assert.equal(fotoCarta(localCafe, 'Mandi´O Chyryry'), '/carta/py011.webp')
+  assert.equal(fotoCarta(localCafe, 'Torta de naranja con almendras'), '/carta/py018.webp')
   assert.notEqual(fotoCarta(localCafe, 'Torta de naranja'), fotoCarta(localCafe, 'Jugo de naranja XL'))
   assert.equal(fotoCarta(localCafe, 'Artículo sin identificar'), null)
 })
