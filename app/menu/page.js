@@ -1,4 +1,5 @@
 'use client'
+import {fotoCarta} from '@/lib/fotosCarta.mjs'
 
 import { useEffect, useState } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
@@ -926,10 +927,12 @@ export default function MenuPage() {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {filteredProducts.map(product => (
                 <Card key={product.id} className="overflow-hidden">
-                  {product.img_url && (
+                  {(product.img_url?.trim() || fotoCarta(restaurant.id, product.nombre)) && (
                     <div className="w-full h-40 bg-gray-100 rounded-t-lg overflow-hidden flex items-center justify-center">
                       <img
-                        src={product.img_url}
+                        src={product.img_url?.trim() || fotoCarta(restaurant.id, product.nombre)}
+                        loading="lazy" decoding="async"
+                        title={product.img_url?.trim()?product.nombre:'Imagen ilustrativa · Podés reemplazarla al editar el producto'}
                         alt={product.nombre}
                         className="w-full h-full object-cover"
                         onError={(e) => {
