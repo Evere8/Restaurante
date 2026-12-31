@@ -1,4 +1,5 @@
 'use client'
+import {ReporteVoz} from '@/components/ConsultaVoz'
 import {AvisosSalon} from '@/components/AtencionMesa'
 
 import { useEffect, useState, useRef } from 'react'
@@ -1072,6 +1073,7 @@ export default function PedidosPage() {
           </div>
         </div>
 
+        {restaurant?.id && <ReporteVoz local={restaurant.id} refresh={loadOrders}/>}
         <AvisosSalon local={restaurant?.id} sound={soundEnabled} charge={setPaymentOrderId} refresh={loadOrders}/>
         <div className="grid grid-cols-1 gap-6 items-start md:grid-cols-2">
           <section className="min-w-0">

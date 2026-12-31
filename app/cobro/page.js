@@ -1,4 +1,5 @@
 'use client'
+import {ReporteVoz} from '@/components/ConsultaVoz'
 import {salon,checkoutDefaults,methods} from '@/lib/salon.mjs'
 
 import { useEffect, useRef, useState } from 'react'
@@ -1319,6 +1320,7 @@ export default function CobroPage() {
           <p className="text-gray-600">Gestiona los pagos de pedidos</p>
         </div>
 
+        {restaurant?.id && !embeddedMode && <ReporteVoz local={restaurant.id} refresh={loadOrders}/>}
         <Tabs defaultValue="acobrar" className="space-y-4">
           <TabsList>
             <TabsTrigger value="acobrar">A Cobrar ({ordersACobrar.length})</TabsTrigger>
