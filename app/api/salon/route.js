@@ -374,7 +374,7 @@ async function voiceMenu(db, local, ids) {
       for (let offset = 0; ; offset += 300) {
         let q = db
           .from('menu_items')
-          .select('id,nombre,precio_base')
+          .select('id,nombre,precio_base,category_id')
           .eq('restaurant_id', local)
           .eq('disponible', true)
           .gte('precio_base', 0)
@@ -451,18 +451,18 @@ async function createVoiceOrder(db, u, b) {
 }
 async function voiceInvoices(db, b) {
   const { local, order } = b
-  const cutoff = paidHistoryStart()
-  let from, to
   if (order) check(uuid(order))
-  else {
-    check(typeof b.query === 'string' && b.query.length <= 240)
-    let range
-    try {
-      range = invoiceQuery(b.query)
-      ;[from, to] = interval(range.start, range.end)
-    } catch (e) {
-      throw new SalonError(e.message)
-    }
+  const query = b.query
+  if (!order || query != null) check(typeof query === 'string' && query.length > 0 && query.length <= 240)
+  let range, from, to
+  try {
+    range = query ? invoiceQuery(query) : { start: localDay(new Date(paidHistoryStart())), end: localDay() }
+    ;[from, to] = interval(range.start, range.end)
+  } catch (e) {
+    throw new SalonError(e.message)
+  }
+  const period = `and(fecha_pago.gte.${from},fecha_pago.lt.${to}),and(fecha_pago.is.null,created_at.gte.${from},created_at.lt.${to})`
+  if (!order) {
     check(range.name.length <= 100)
     const matches = [],
       suggestions = []
@@ -473,17 +473,7 @@ async function voiceInvoices(db, b) {
           .select('*,customers(nombre,restaurant_id)')
           .eq('restaurant_id', local)
           .eq('estado', 'PAGADO')
-          .or(
-            'and(fecha_pago.gte.' +
-              from +
-              ',fecha_pago.lt.' +
-              to +
-              '),and(fecha_pago.is.null,created_at.gte.' +
-              from +
-              ',created_at.lt.' +
-              to +
-              ')',
-          )
+          .or(period)
           .order('fecha_pago', { ascending: false, nullsFirst: false })
           .order('id')
           .range(i, i + 249),
@@ -491,7 +481,7 @@ async function voiceInvoices(db, b) {
       for (const row of page) {
         if (row.customers?.restaurant_id !== local) row.customers = null
         const exact = matchName(row, range.name)
-        if (exact || (suggestions.length < 21 && matchName(row, range.name, true)))
+        if (exact || (!matches.length && matchName(row, range.name, true)))
           (exact ? matches : suggestions).push({
             id: row.id,
             name: customerName(row),
@@ -499,16 +489,14 @@ async function voiceInvoices(db, b) {
             total: Number(row.total),
             mesa: row.mesa,
           })
-        if (matches.length > 20) break
       }
-      if (matches.length > 20 || page.length < 250) break
+      if (page.length < 250) break
     }
     const found = matches.length ? matches : suggestions
     return json({
       ...range,
       similar: !matches.length && !!suggestions.length,
-      more: found.length > 20,
-      results: found.slice(0, 20),
+      results: found,
     })
   }
   const row = await read(
@@ -520,11 +508,12 @@ async function voiceInvoices(db, b) {
       .eq('id', order)
       .eq('restaurant_id', local)
       .eq('estado', 'PAGADO')
-      .or('fecha_pago.gte.' + cutoff + ',and(fecha_pago.is.null,created_at.gte.' + cutoff + ')')
+      .or(period)
       .maybeSingle(),
   )
   check(row?.order_items?.length, 'No encontramos el detalle de ese cobro.', 404)
   if (row.customers?.restaurant_id !== local) row.customers = null
+  if (range.name) check(matchName(row, range.name, true), 'El cobro no coincide con la búsqueda.', 404)
   const cfg = await db
     .from('factura_config')
     .select('config')
