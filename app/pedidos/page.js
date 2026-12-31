@@ -1,7 +1,9 @@
 'use client'
 import { ReporteVoz, usePedidoDictado } from '@/components/ConsultaVoz'
 import { ConfirmarPedidoVoz } from '@/components/OperacionesVoz'
-import { clean, quote, choices, voiceRights } from '@/lib/accionesVoz.mjs'
+import { useDesign } from '@/components/DisenoVoz'
+import { activePromo } from '@/lib/asistente.mjs'
+import { clean, quote, choices, voiceRights, matchName } from '@/lib/accionesVoz.mjs'
 import { methods } from '@/lib/salon.mjs'
 import {AvisosSalon} from '@/components/AtencionMesa'
 
@@ -45,6 +47,8 @@ const formatOrderItemSnapshot = (item, { nuevo = false } = {}) => {
 export default function PedidosPage() {
   const { user, restaurant, loading: authLoading } = useAuth()
   const { formatCurrency } = useCurrency()
+  const { layout } = useDesign(restaurant?.id,user,true)
+  const orderGrid=layout==='wide'?'grid grid-cols-1 gap-4':layout==='compact'?'grid grid-cols-1 gap-1 md:grid-cols-2 [&>div>div]:p-2 [&_button]:text-xs':'grid grid-cols-1 gap-2 md:grid-cols-2'
   const { colors: themeColors } = useTheme()
   const router = useRouter()
   const [categories, setCategories] = useState([])
@@ -207,10 +211,17 @@ export default function PedidosPage() {
   }
 
   // Obtener promoción activa para un producto
+  useEffect(()=>{
+    if(!restaurant?.id)return
+    const reload=()=>loadPromotions()
+    window.addEventListener('crm:promos',reload)
+    return ()=>window.removeEventListener('crm:promos',reload)
+  },[restaurant?.id])
+
   const getProductPromotion = (productId, source = voice?.promos) => {
     for (const promo of source || promotions) {
       const hasProduct = promo.promocion_items?.some(pi => pi.menu_item_id === productId)
-      if (hasProduct && (source || promo.activa)) {
+      if (hasProduct && activePromo(promo) && (source || promo.activa)) {
         return promo
       }
     }
@@ -1112,6 +1123,8 @@ export default function PedidosPage() {
     }
   }
   if (unresolved.length) voiceWarning = 'Elegí o descartá los productos pendientes antes de continuar.'
+  const related=voice && !orderForm.customer_id && clean(orderForm.customer_nombre).length>=3
+    ? customers.filter(c=>matchName({customer_nombre:c.nombre},orderForm.customer_nombre,true)).slice(0,4):[]
   const term = clean(searchTerm)
   const filteredProducts = (voice?.menu || products).filter(p => {
     // Si hay búsqueda, mostrar resultados sin importar categoría
@@ -1193,7 +1206,7 @@ export default function PedidosPage() {
                 className="h-8 bg-white pl-9 text-sm"
               />
             </div>
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+            <div className={orderGrid}>
               {filteredEnProceso.map(order => (
                 <Card key={order.id} className={`min-w-0 ${order.estado === 'NUEVO' ? 'border border-blue-400' : order.estado === 'LISTO' ? 'border border-green-400' : 'border border-yellow-400'} ${order.origen === 'DIGITAL' ? 'ring-1 ring-purple-400' : ''}`}>
                   <CardHeader className={`p-3 pb-2 ${order.estado === 'NUEVO' ? 'bg-blue-50' : order.estado === 'LISTO' ? 'bg-green-50' : 'bg-yellow-50'}`}>
@@ -1323,7 +1336,7 @@ export default function PedidosPage() {
                 className="h-8 bg-white pl-9 text-sm"
               />
             </div>
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+            <div className={orderGrid}>
               {filteredEntregados.map(order => (
                 <Card key={order.id} className="min-w-0 border border-purple-200 hover:border-purple-400 transition-all">
                   <CardHeader className="bg-purple-50 p-3 pb-2">
@@ -1696,6 +1709,10 @@ export default function PedidosPage() {
                       searchBy="all"
                       placeholder="Escribir o buscar cliente..."
                     />
+                    {related.length>0&&<div className="rounded-lg bg-slate-50 p-2 text-sm">
+                      <p>¿Es alguno de estos clientes?</p>
+                      {related.map(c=><button type="button" key={c.id} onClick={()=>handleOrderCustomerSelect(c)} className="block py-2 text-orange-700 underline">{c.nombre}</button>)}
+                    </div>}
                     <p className="text-xs text-gray-500">
                       Escribí el nombre libremente o elegí un cliente registrado para cargar sus datos.
                     </p>
