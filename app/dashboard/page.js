@@ -1,4 +1,5 @@
 'use client'
+import { MySections, useDesign } from '@/components/DisenoVoz'
 import { MisGraficos } from '@/components/TableroVoz'
 import {ReporteVoz} from '@/components/ConsultaVoz'
 import {interval,localDay,move} from '@/lib/voz.mjs'
@@ -19,6 +20,8 @@ import { toast } from 'sonner'
 export default function DashboardPage() {
   const { user, restaurant, loading: authLoading } = useAuth()
   const { formatCurrency } = useCurrency()
+  const design=useDesign(restaurant?.id,user)
+  const rankFirst=!!design.rank?.first
   const router = useRouter()
   const [kpis, setKpis] = useState({
     ventasHoy: 0,
@@ -228,6 +231,32 @@ export default function DashboardPage() {
     PAGADO: 'bg-gray-500'
   }
 
+  const ranking=(
+          <Card>
+            <CardHeader>
+              <CardTitle>Top 5 Productos Más Vendidos</CardTitle>
+            </CardHeader>
+            <CardContent>
+              {topProducts.length > 0 ? (
+                <div className="space-y-3">
+                  {topProducts.map((product, idx) => (
+                    <div key={idx} className="flex items-center justify-between">
+                      <div className="flex items-center space-x-3">
+                        <div className="w-8 h-8 rounded-full bg-orange-100 flex items-center justify-center font-bold text-orange-600">
+                          {idx + 1}
+                        </div>
+                        <span className="font-medium">{product.nombre}</span>
+                      </div>
+                      <Badge variant="secondary">{product.cantidad} vendidos</Badge>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-gray-500 text-center py-8">No hay datos de ventas aún</p>
+              )}
+            </CardContent>
+          </Card>
+  )
   return (
     <div className="flex min-h-screen bg-gray-50">
       <Sidebar />
@@ -240,6 +269,8 @@ export default function DashboardPage() {
 
         {restaurant?.id && <ReporteVoz local={restaurant.id} refresh={loadDashboardData}/>}
 
+        {rankFirst&&<div className="mb-5">{ranking}</div>}
+        {restaurant?.id && <MySections design={design} local={restaurant.id}/>}
         {restaurant?.id && <MisGraficos local={restaurant.id} user={user} />}
 
         {/* KPIs */}
@@ -305,7 +336,7 @@ export default function DashboardPage() {
           </Card>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
+        <div className={rankFirst?'grid gap-6 mb-6':'grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6'}>
           {/* Gráfico de Ventas */}
           <Card>
             <CardHeader>
@@ -324,31 +355,7 @@ export default function DashboardPage() {
             </CardContent>
           </Card>
 
-          {/* Top 5 Productos */}
-          <Card>
-            <CardHeader>
-              <CardTitle>Top 5 Productos Más Vendidos</CardTitle>
-            </CardHeader>
-            <CardContent>
-              {topProducts.length > 0 ? (
-                <div className="space-y-3">
-                  {topProducts.map((product, idx) => (
-                    <div key={idx} className="flex items-center justify-between">
-                      <div className="flex items-center space-x-3">
-                        <div className="w-8 h-8 rounded-full bg-orange-100 flex items-center justify-center font-bold text-orange-600">
-                          {idx + 1}
-                        </div>
-                        <span className="font-medium">{product.nombre}</span>
-                      </div>
-                      <Badge variant="secondary">{product.cantidad} vendidos</Badge>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="text-gray-500 text-center py-8">No hay datos de ventas aún</p>
-              )}
-            </CardContent>
-          </Card>
+          {!rankFirst && ranking}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

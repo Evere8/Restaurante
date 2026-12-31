@@ -1,3 +1,5 @@
+import { hear, interpretAI, maxVoiceBody, customScreen, schedulePromo } from '@/lib/asistenteServer.mjs'
+import { activePromo, ownerAI } from '@/lib/asistente.mjs'
 import { interpretar, transicion, etiquetas } from '@/lib/vozEquipo.mjs'
 import { canAdvance, statusQuery, chartRange, cashQuery, pending, series } from '@/lib/vozTablero.mjs'
 import { readPaidOrder } from '@/lib/checkoutAmounts.mjs'
@@ -248,6 +250,12 @@ function limit(req, action) {
     voiceStatus: 60,
     chart: 36,
     voiceMenu: 80,
+    listen: 24,
+    understand: 24,
+    applyDesign: 12,
+    moduleSave: 24,
+    expenseView: 36,
+    voicePromo: 8,
     voiceCreate: 60,
   }[action]
   if (typeof quota !== 'number') return
@@ -346,12 +354,18 @@ async function guest(db, b) {
     read(
       db
         .from('promociones')
-        .select('id,nombre,precio_final,porcentaje_descuento,tipo_descuento,promocion_items(menu_item_id)')
+        .select(
+          'id,nombre,motivo,precio_final,porcentaje_descuento,tipo_descuento,promocion_items(menu_item_id)',
+        )
         .eq('restaurant_id', local)
         .eq('activa', true),
     ),
   ])
-  const accounts = priceCart(b.accounts, menu, promo)
+  const accounts = priceCart(
+    b.accounts,
+    menu,
+    promo.filter((p) => activePromo(p)),
+  )
   await read(
     db.rpc('salon_pedir', {
       p_local: local,
@@ -389,13 +403,13 @@ async function voiceMenu(db, local, ids) {
     read(
       db
         .from('promociones')
-        .select('id,tipo_descuento,porcentaje_descuento,promocion_items(menu_item_id)')
+        .select('id,motivo,tipo_descuento,porcentaje_descuento,promocion_items(menu_item_id)')
         .eq('restaurant_id', local)
         .eq('activa', true)
         .order('id'),
     ),
   ])
-  return { menu, promos }
+  return { menu, promos: promos.filter((p) => activePromo(p)) }
 }
 async function createVoiceOrder(db, u, b) {
   const { local, key, lines, method, tipo, estado } = b
@@ -532,12 +546,40 @@ async function voiceInvoices(db, b) {
   })
 }
 
-async function team(db, b, session) {
+async function team(db, b, session, req) {
   const u = await staff(db, session, b)
   if (['teamList', 'teamCreate', 'teamDelete', 'teamShift'].includes(b.action))
     return json(await administrar(db, b, u, read))
   const { action, local } = b
   const rights = voiceRights(u)
+  if (action === 'listen' || action === 'understand') {
+    check(
+      rights.order || rights.cash || rights.report || canAdvance(u) || ownerAI(u),
+      'Sin acceso a voz.',
+      403,
+    )
+    if (action === 'understand') return json(await interpretAI(req, b, u))
+    let products = []
+    if (rights.order) {
+      const r = await db
+        .from('menu_items')
+        .select('nombre')
+        .eq('restaurant_id', local)
+        .eq('disponible', true)
+        .limit(160)
+      products = (r.data || []).filter((p) =>
+        /mbe|chip|cafe|caf[eé]|marm|empan|sopa|cocid|terer|tort|tost/i.test(p.nombre),
+      )
+    }
+    return json(await hear(req, b, u.id, products))
+  }
+  if (action === 'voicePromo') return json(await schedulePromo(db, b, u, read))
+  if (
+    ['myDesign', 'applyDesign', 'orderLayout', 'moduleList', 'moduleSave', 'expenseView'].includes(action)
+  ) {
+    if (action === 'orderLayout') check(rights.order || canAdvance(u), 'Sin acceso a pedidos.', 403)
+    return json(await customScreen(db, b, u, read))
+  }
   if (action === 'voiceStatus') {
     check(canAdvance(u), 'Sin permiso para cambiar pedidos.', 403)
     const query = trim(b.query, 180)
@@ -755,9 +797,10 @@ export async function POST(req) {
     const origin = req.headers.get('origin')
     check(!origin || new URL(origin).host === req.headers.get('host'), 'Origen no permitido.', 403)
     const txt = await req.text()
-    check(txt.length < 65000, 'La solicitud es demasiado grande.', 413)
+    check(txt.length < maxVoiceBody, 'La solicitud es demasiado grande.', 413)
     const b = JSON.parse(txt)
     check(b && typeof b.action === 'string')
+    check(b.action === 'listen' || txt.length < 65000, 'La solicitud es demasiado grande.', 413)
     limit(req, b.action)
     const secret = process.env.SUPABASE_SERVICE_ROLE_KEY
     check(secret, setup, 503)
@@ -774,7 +817,7 @@ export async function POST(req) {
     }
     check(uuid(b.local))
     if (['init', 'ranking', 'order', 'track', 'bill', 'call'].includes(b.action)) return await guest(db, b)
-    return await team(db, b, session && hash(session))
+    return await team(db, b, session && hash(session), req)
   } catch (e) {
     if (e instanceof SalonError) return json({ error: e.message }, e.status)
     if (e instanceof SyntaxError) return json({ error: 'Solicitud inválida.' }, 400)

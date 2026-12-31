@@ -12,9 +12,39 @@ import { salon } from '@/lib/salon.mjs'
 import { localDay, display, menuQuery, normalize } from '@/lib/voz.mjs'
 import { useCurrency } from '@/contexts/CurrencyContext'
 
+import { DesignReview } from './DisenoVoz'
+import { clearSpeech, designIntent, followUp, ownerAI, wave64 } from '@/lib/asistente.mjs'
+import { clean } from '@/lib/accionesVoz.mjs'
 import { iniciarCaptura, prepararMuestras } from '@/lib/capturaVoz.mjs'
 
-function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear, date, setDate }) {
+// No se persisten grabaciones, nombres ni consultas. Solo se recuerda el motor preferido.
+let unavailableUntil = 0
+function InputVoz({
+  local,
+  designer,
+  equipo,
+  mic,
+  admin = false,
+  rights,
+  query,
+  onResult,
+  onClear,
+  date,
+  setDate,
+}) {
+  const [engine, choose] = useState(() => {
+    if (!admin && !equipo) return 'auto'
+    try {
+      const mode = window.localStorage.getItem('voz-modo-v2')
+      return ['local', 'preciso', 'auto'].includes(mode) ? mode : 'cloud'
+    } catch {
+      return 'cloud'
+    }
+  })
+  const [notice, info] = useState('')
+  const [heard, setHeard] = useState('')
+  const ctrl = useRef(null)
+  const manual = useRef(false)
   const [input, setInput] = useState(''),
     [stage, setStage] = useState(''),
     [error, setError] = useState(''),
@@ -45,6 +75,7 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
     listening = stage === 'fast' || stage === 'local'
   function dispose() {
     sequence.current++
+    ctrl.current?.abort()
     capture.current?.cancel()
     capture.current = null
     clearTimeout(timer.current)
@@ -58,9 +89,11 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
     setError('')
     setRetry(null)
     setInput('')
+    setHeard('')
   }
-  async function ask(value) {
-    const text = value.trim()
+  async function ask(value, spoken = false) {
+    const text = spoken ? clearSpeech(value) : value.trim()
+    if (spoken) setHeard(text)
     if (!text) return
     const seq = ++sequence.current
     setInput(text)
@@ -70,7 +103,10 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
     setRetry(null)
     onClear()
     try {
-      const data = await query(text)
+      const data = await query(text, {
+        cloud: engine === 'cloud' && !manual.current && Date.now() >= unavailableUntil,
+        spoken,
+      })
       if (seq === sequence.current) onResult(data)
     } catch (e) {
       if (seq === sequence.current) {
@@ -81,7 +117,7 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
       if (seq === sequence.current) setStage('')
     }
   }
-  function start(local = false) {
+  function start(forceLocal = false) {
     if (listening) {
       capture.current?.send()
       return
@@ -97,8 +133,17 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
     setStage('Solicitando permiso para usar el micrófono…')
     onClear()
     // Registrar la captura antes de procesar callbacks sincrónicos del dispositivo.
+    manual.current = forceLocal
+    const cloud = !forceLocal && engine === 'cloud' && Date.now() >= unavailableUntil
+    info(
+      engine === 'cloud' && !cloud && !forceLocal
+        ? 'IA no disponible temporalmente. Usando reconocimiento en el dispositivo.'
+        : '',
+    )
+    setHeard('')
     const c = iniciarCaptura({
-      local,
+      local: forceLocal || engine !== 'auto',
+      cloud,
       onReady: (mode) => {
         if (seq === sequence.current) setStage(mode === 'sending' ? 'Procesando la grabación…' : mode)
       },
@@ -113,7 +158,7 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
         if (!final) setInput(text)
         else {
           capture.current = null
-          ask(text)
+          ask(text, true)
         }
       },
       onAudio: (audio) => {
@@ -136,7 +181,11 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
   function file(e) {
     const audio = e.target.files?.[0]
     e.target.value = ''
-    if (audio && !busy) transcribe(audio)
+    if (audio && !busy) {
+      manual.current = false
+      info('')
+      transcribe(audio)
+    }
   }
   async function transcribe(audio) {
     const seq = ++sequence.current
@@ -180,9 +229,44 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
         e.name === 'Error' ? e.message : 'El navegador no pudo leer ese formato. Probá con MP3 o WAV.',
       )
     }
+    if ((admin || equipo) && engine === 'cloud' && !manual.current && Date.now() >= unavailableUntil) {
+      setStage('Transcribiendo con IA…')
+      const controller = new AbortController()
+      ctrl.current = controller
+      const timeout = setTimeout(() => controller.abort(), 19500)
+      try {
+        const r = await fetch(equipo ? '/api/equipo' : '/api/salon', {
+          method: 'POST',
+          cache: 'no-store',
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ local, action: 'listen', audio: wave64(samples) }),
+        })
+        const d = await r.json().catch(() => ({}))
+        if (seq !== sequence.current) return
+        if (r.ok && d.text) {
+          clearTimeout(timer.current)
+          info('Transcripción con IA')
+          return ask(d.text, true)
+        }
+        if (equipo && [401, 403].includes(r.status)) return fail(d.error || 'Comprobá tu turno.')
+        if ([402, 403, 503].includes(r.status)) unavailableUntil = Date.now() + 120000
+        info(
+          r.status === 503 && d.error?.startsWith('Modo local')
+            ? d.error
+            : 'Usando el reconocimiento local de respaldo.',
+        )
+      } catch {
+        if (seq !== sequence.current) return
+        info('Sin conexión con la IA. Usando reconocimiento local.')
+      } finally {
+        clearTimeout(timeout)
+      }
+    }
     try {
       setStage('Preparando el reconocimiento local…')
-      const w = worker.current ?? new Worker('/salon-voz.js?v=4', { type: 'module' })
+      const model = engine === 'preciso' ? 'preciso' : 'base'
+      const w = worker.current ?? new Worker('/salon-voz.js?v=5&modelo=' + model, { type: 'module' })
       worker.current = w
       const offline =
         'No se pudo cargar el reconocimiento local. Verificá Internet y reintentá con este audio.'
@@ -195,7 +279,7 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
           return
         }
         clearTimeout(timer.current)
-        if (data.text) ask(data.text)
+        if (data.text) ask(data.text, true)
         else if (data.error === 'empty')
           fail('No detecté palabras claras. Acercate al micrófono y repetí la pregunta.')
         else
@@ -340,6 +424,41 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
           )}
         </div>
       ) : null}
+      {(admin || equipo) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+          <label className="flex items-center gap-2">
+            Motor de voz
+            <select
+              value={engine}
+              disabled={busy && !listening}
+              className="rounded-lg border px-2 py-1.5 bg-white"
+              onChange={(e) => {
+                const value = e.target.value
+                if (listening) cancel()
+                worker.current?.terminate()
+                worker.current = null
+                choose(value)
+                manual.current = false
+                unavailableUntil = 0
+                info('')
+                try {
+                  localStorage.setItem('voz-modo-v2', value)
+                } catch {}
+              }}
+            >
+              <option value="cloud">IA + respaldo local</option>
+              <option value="local">Local · Liviano</option>
+              <option value="preciso">Local · Alta precisión</option>
+              <option value="auto">Navegador · Rápido</option>
+            </select>
+          </label>
+          {engine === 'preciso' && <span>La primera descarga es grande. Recomendamos Wi-Fi.</span>}
+          {engine === 'cloud' && <span>{notice || 'Audio y consultas con OpenAI vía Vercel'}</span>}
+        </div>
+      )}
+      {heard && !busy && heard !== input && (
+        <p className="text-xs text-slate-500">Dictado anterior · {heard}</p>
+      )}
       {error && (
         <div className="p-3 bg-amber-50 rounded-lg text-sm text-amber-950">
           <p role="alert">{error}</p>
@@ -398,6 +517,8 @@ function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear
         ))}
         {admin &&
           [
+            ...(designer ? [['Nueva sección', 'Creame una sección de ']] : []),
+            ...(designer && rights.order ? [['Promoción semanal', 'Creame una promoción del ']] : []),
             ...(rights.order ? [['Armar pedido', 'Creame un pedido con ']] : []),
             ...(rights.cash
               ? [
@@ -599,7 +720,14 @@ export function ReporteVoz({ local, refresh, equipo }) {
           if (e.target === e.currentTarget) dismiss()
         }}
       >
-        <VoicePanel equipo={equipo} local={local} refresh={refresh} mic={mic} dismiss={dismiss} />
+        <VoicePanel
+          key={local || 'turno'}
+          equipo={equipo}
+          local={local}
+          refresh={refresh}
+          mic={mic}
+          dismiss={dismiss}
+        />
       </div>
     ) : (
       <button
@@ -671,7 +799,79 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
   const router = useRouter()
   const pathname = usePathname()
   const { setPending } = usePedidoDictado()
-  async function query(input) {
+  const previousRead = useRef(null)
+  async function design(spec, input, cloud) {
+    if (!ownerAI(user)) throw Error('Solo el dueño puede modificar el diseño o crear promociones.')
+    const key = crypto.randomUUID()
+    if (spec.type === 'promo') {
+      if (!rights.order || user.permisos?.menu === false) throw Error('Necesitás permisos de Menú y Pedidos.')
+      const { menu } = await salon('voiceMenu', { local })
+      const names = menu.filter((p) => (' ' + clean(input) + ' ').includes(' ' + clean(p.nombre) + ' '))
+      return { kind: 'design', spec: { ...spec, id: names.length === 1 ? names[0].id : '' }, key, menu }
+    }
+    if (spec.type === 'module' && cloud) {
+      try {
+        const answer = await salon('understand', { local, input })
+        if (answer.module) spec = answer.module
+      } catch {}
+    }
+    const { revision, undo } = await salon('myDesign', { local })
+    if (spec.type === 'undo' && !undo) throw Error('No hay una personalización anterior para restaurar.')
+    return { kind: 'design', spec, key, revision }
+  }
+  async function query(text, options = {}) {
+    const input = followUp(text, previousRead.current)
+    const spec = designIntent(input)
+    if (spec) return design(spec, input, options.cloud)
+    const answer = async () => {
+      const s = clean(input)
+      if (
+        !options.cloud ||
+        /^(no|nunca)\b|\b(cobrar|cobra|anular|borrar|cancelar|pagado|eliminar|entregar|entregado|termine|iniciar|editar|cambiar)\b/.test(
+          s,
+        )
+      )
+        return null
+      const a = await salon('understand', { local, input, previous: previousRead.current?.input || '' })
+      if (a.question) throw Error(a.question)
+      if (a.query && !routeFor(a.query) && !statusQuery(a.query) && !cashQuery(a.query)) {
+        const chart = chartQuery(a.query)
+        if (chart && chart.mode !== 'preview') return null
+        return { ...(await interpret(a.query)), interpreted: a.query, input: a.query }
+      }
+      return null
+    }
+    let result
+    try {
+      result = await interpret(input)
+    } catch (e) {
+      if (
+        e.status ||
+        statusQuery(input) ||
+        cashQuery(input) ||
+        /\b(pedido|comanda|orden)\b/.test(clean(input))
+      )
+        throw e
+      result = await answer()
+      if (!result) throw e
+    }
+    if (
+      ['report', 'invoice', 'chart'].includes(result.kind) &&
+      !['undo', 'remove'].includes(result.chart?.mode)
+    ) {
+      const value = result.input || input
+      previousRead.current = {
+        kind: result.kind,
+        input: value,
+        name: result.name,
+        metric: result.chart?.metric,
+        product: result.chart?.product,
+      }
+      if (input !== text && !result.interpreted) result.interpreted = input
+    }
+    return result
+  }
+  async function interpret(input) {
     const path = routeFor(input)
     if (path) {
       const permission = path === '/pagos' ? 'configuracion' : path.slice(1)
@@ -775,6 +975,8 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
         </button>
       </div>
       <InputVoz
+        local={local}
+        designer={!equipo && ownerAI(user)}
         admin={!equipo}
         equipo={!!equipo}
         rights={rights}
@@ -792,6 +994,14 @@ function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
         }
         onClear={() => setData(null)}
       />
+      {data?.interpreted && (
+        <p role="status" className="mt-2 text-sm text-slate-600">
+          Interpreté «{data.interpreted}»
+        </p>
+      )}
+      {data?.kind === 'design' && (
+        <DesignReview key={data.key} data={data} user={user} local={local} close={close} />
+      )}
       {equipo && data?.choices && (
         <div className="pt-2 text-sm">
           <p className="font-semibold">

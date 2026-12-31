@@ -1,4 +1,5 @@
 'use client'
+import { activePromo } from '@/lib/asistente.mjs'
 import MesasQR from '@/components/MesasQR'
 import {canManage} from '@/lib/salon.mjs'
 
@@ -201,6 +202,12 @@ export default function MenuDigitalPage() {
     }
   }
 
+  useEffect(()=>{
+    if(!restaurant?.id)return
+    const reload=()=>loadPromotions()
+    window.addEventListener('crm:promos',reload)
+    return ()=>window.removeEventListener('crm:promos',reload)
+  },[restaurant?.id])
   const loadPromotions = async () => {
     try {
       const { data, error } = await supabase
@@ -764,7 +771,7 @@ export default function MenuDigitalPage() {
                               <Gift className="h-12 w-12 text-white" />
                             )}
                             <Badge className={`absolute top-2 right-2 ${promo.activa ? 'bg-green-500' : 'bg-gray-500'}`}>
-                              {promo.activa ? 'Activa' : 'Inactiva'}
+                              {promo.activa ? activePromo(promo) ? 'Activa' : 'Programada' : 'Inactiva'}
                             </Badge>
                             <Badge className="absolute top-2 left-2 bg-red-600">
                               {promo.tipo_descuento === '2x1' ? '2x1' : `-${promo.porcentaje_descuento}%`}
