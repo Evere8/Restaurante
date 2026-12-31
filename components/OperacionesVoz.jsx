@@ -1,14 +1,12 @@
 'use client'
 import { useState, useRef, useEffect } from 'react'
-import { Trash2, Plus, Check, FileText, ChevronRight } from 'lucide-react'
+import { Check, FileText, ChevronRight } from 'lucide-react'
 import { useCurrency } from '@/contexts/CurrencyContext'
 import { salon, methods } from '@/lib/salon.mjs'
 import { display } from '@/lib/voz.mjs'
-import { choices, quote } from '@/lib/accionesVoz.mjs'
+import { quote } from '@/lib/accionesVoz.mjs'
 import { Dialog, DialogTitle, DialogDescription, DialogContent } from '@/components/ui/dialog'
 
-const field =
-  'block w-full mt-1 rounded-lg p-2 border border-slate-300 text-base bg-white text-slate-950 min-w-0'
 const primary = 'rounded-lg py-2.5 px-4 bg-orange-700 text-white font-semibold disabled:opacity-50 text-sm'
 const secondary = 'rounded-lg py-2 px-3 bg-slate-100 text-slate-800 text-sm font-medium disabled:opacity-50'
 const dateTime = (x) =>
@@ -22,6 +20,7 @@ export function FacturasVoz({ data, local, close }) {
   const [busy, setBusy] = useState(''),
     [error, setError] = useState(''),
     [pdf, setPdf] = useState(null)
+  const [visible, setVisible] = useState(20)
   const current = useRef(0)
   useEffect(
     () => () => {
@@ -42,7 +41,7 @@ export function FacturasVoz({ data, local, close }) {
     setPdf(null)
     try {
       const [f, { generarFacturaPDF, calcularTotalesFactura }] = await Promise.all([
-        salon('voiceInvoices', { local, order: row.id }),
+        salon('voiceInvoices', { local, query: data.input, order: row.id }),
         import('@/lib/facturaGenerator'),
       ])
       if (current.current !== attempt) return
@@ -92,8 +91,8 @@ export function FacturasVoz({ data, local, close }) {
         </button>
       </div>
       <p className="text-xs text-slate-600 mb-3">
-        {display(data.start)} – {display(data.end)} ·{' '}
-        {data.more ? 'Últimos 20. Agregá una fecha para acotar la búsqueda.' : 'Solo pedidos cobrados'}
+        {display(data.start)} – {display(data.end)} · {data.results.length}{' '}
+        {data.results.length === 1 ? 'pedido cobrado' : 'pedidos cobrados'}
       </p>
       {data.similar && (
         <p className="p-2 text-amber-900 bg-amber-50 rounded-lg mb-2">
@@ -101,16 +100,14 @@ export function FacturasVoz({ data, local, close }) {
         </p>
       )}
       {!data.results.length && (
-        <p role="status">
-          Sin coincidencias. Revisá el nombre o probá con otra fecha de los últimos dos meses.
-        </p>
+        <p role="status">Sin coincidencias en este período. Revisá el nombre o probá con otro mes.</p>
       )}
       {error && (
         <p role="alert" className="text-red-700">
           {error}
         </p>
       )}
-      {data.results.map((row) => (
+      {data.results.slice(0, visible).map((row) => (
         <div key={row.id} className="border-t py-2">
           <button
             disabled={!!busy}
@@ -155,28 +152,25 @@ export function FacturasVoz({ data, local, close }) {
           )}
         </div>
       ))}
+      {visible < data.results.length && (
+        <button className={secondary} onClick={() => setVisible(visible + 20)}>
+          Ver más comprobantes ({visible} de {data.results.length})
+        </button>
+      )}
     </div>
   )
 }
 
-export function PedidoVoz({ data, local, close, refresh }) {
+export function ConfirmarPedidoVoz({ data, local, close, edit, refresh }) {
   const { formatCurrency: fmt } = useCurrency()
-  const { menu, promos, cash } = data
-  const [d, set] = useState(data.draft),
-    [check, setCheck] = useState(false),
-    [received, setReceived] = useState(false),
+  const { menu, promos, draft: d } = data
+  const [received, setReceived] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
     [done, setDone] = useState(null),
     [uncertain, setUncertain] = useState(false)
   const lock = useRef(false)
-  const update = (patch) => {
-    set({ ...d, ...patch })
-    setError('')
-    setReceived(false)
-  }
-  const line = (i, patch) => update({ lines: d.lines.map((v, j) => (i === j ? { ...v, ...patch } : v)) })
-  const lines = d.lines.map(({ id, cantidad }) => ({ id, cantidad: Number(cantidad) }))
+  const lines = d.lines
   let priced, warning
   try {
     priced = quote(lines, menu, promos)
@@ -193,7 +187,7 @@ export function PedidoVoz({ data, local, close, refresh }) {
           ? 'Falta el nombre del cliente.'
           : '')
   async function submit() {
-    if (invalid || !check || lock.current || (d.method && !received)) return
+    if (invalid || lock.current || (d.method && !received)) return
     lock.current = true
     setBusy(true)
     setError('')
@@ -242,175 +236,11 @@ export function PedidoVoz({ data, local, close, refresh }) {
         onEscapeKeyDown={(e) => e.preventDefault()}
         className="w-[calc(100%-1.5rem)] sm:max-w-xl max-h-[90dvh] overflow-y-auto p-4 sm:p-6 text-slate-900 rounded-xl gap-3 [&>button:last-child]:hidden"
       >
-        <DialogTitle className="text-xl">
-          {done ? 'Pedido registrado' : check ? 'Confirmá el pedido' : 'Revisá el pedido'}
-        </DialogTitle>
+        <DialogTitle className="text-xl">{done ? 'Pedido registrado' : 'Confirmá el pedido'}</DialogTitle>
         <DialogDescription className="leading-snug">
-          {done
-            ? 'Ya aparece en Pedidos.'
-            : check
-              ? 'Revisá el total y el estado antes de enviar.'
-              : 'Borrador de voz · Todavía no se envió a cocina.'}
+          {done ? 'Ya aparece en Pedidos.' : 'Revisá el total y el estado antes de enviar.'}
         </DialogDescription>
-        {!check ? (
-          <div className="space-y-3 text-sm min-w-0">
-            <div className="text-xs leading-5 rounded-lg bg-slate-50 px-3 py-2 text-slate-600 break-words">
-              «{data.input}»
-            </div>
-            <div className="grid sm:grid-cols-2 gap-3">
-              <label>
-                Nombre del cliente
-                <input
-                  className={field}
-                  value={d.name}
-                  maxLength={80}
-                  placeholder="Nombre"
-                  onChange={(e) => update({ name: e.target.value })}
-                />
-              </label>
-              <label>
-                Entrega
-                <select
-                  aria-label="Entrega"
-                  value={d.tipo}
-                  onChange={(e) => update({ tipo: e.target.value })}
-                  className={field}
-                >
-                  <option value="">Elegí una opción</option>
-                  <option value="SALA">En mesa</option>
-                  <option value="PARA_LLEVAR">Para llevar</option>
-                  <option value="DELIVERY">Delivery</option>
-                </select>
-              </label>
-              {d.tipo === 'SALA' && (
-                <label>
-                  Mesa
-                  <input
-                    className={field}
-                    maxLength={32}
-                    value={d.mesa}
-                    onChange={(e) => update({ mesa: e.target.value })}
-                  />
-                </label>
-              )}
-            </div>
-            <div className="flex items-center justify-between">
-              <h3 className="font-semibold">Productos</h3>
-              <button
-                type="button"
-                disabled={d.lines.length >= 25}
-                className="text-orange-800 font-semibold p-1.5 flex gap-1"
-                onClick={() => update({ lines: [...d.lines, { id: '', term: '', cantidad: 1 }] })}
-              >
-                <Plus size={16} />
-                Agregar
-              </button>
-            </div>
-            {d.lines.map((v, i) => {
-              const ranked = choices(v.term, menu)
-                .slice(0, 6)
-                .map((c) => menu.find((p) => p.id === c.id))
-              const options = ranked.concat(menu.filter((p) => !ranked.includes(p)))
-              return (
-                <div key={i} className="grid grid-cols-[minmax(0,1fr)_4rem_2rem] items-end gap-2">
-                  <label
-                    className={
-                      'min-w-0 text-xs ' + (!v.id ? 'text-amber-800 font-semibold' : 'text-slate-600')
-                    }
-                  >
-                    {!v.id ? 'Elegí para «' + (v.term || 'producto') + '»' : v.term || 'Producto'}
-                    <select
-                      className={field}
-                      aria-label={'Producto ' + (i + 1)}
-                      value={v.id}
-                      onChange={(e) => line(i, { id: e.target.value })}
-                    >
-                      <option value="">Elegí el producto</option>
-                      {options.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.nombre} · {fmt(p.precio_base)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="text-xs text-slate-600">
-                    Cant.
-                    <input
-                      aria-label={'Cantidad ' + (i + 1)}
-                      type="number"
-                      min="1"
-                      max="99"
-                      inputMode="numeric"
-                      className={field}
-                      value={v.cantidad}
-                      onChange={(e) => line(i, { cantidad: e.target.value })}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    aria-label={'Quitar producto ' + (i + 1)}
-                    onClick={() => update({ lines: d.lines.filter((_, j) => j !== i) })}
-                    className="text-red-700 h-11 flex items-center justify-center"
-                  >
-                    <Trash2 size={16} />
-                  </button>
-                </div>
-              )
-            })}
-            <label className="block">
-              Nota para cocina
-              <input
-                className={field}
-                maxLength={180}
-                placeholder="Opcional"
-                value={d.note || ''}
-                onChange={(e) => update({ note: e.target.value })}
-              />
-            </label>
-            <div className="grid sm:grid-cols-2 gap-3">
-              <label>
-                Estado inicial
-                <select
-                  className={field}
-                  value={d.estado}
-                  onChange={(e) => update({ estado: e.target.value })}
-                >
-                  <option value="NUEVO">Nuevo</option>
-                  <option value="PREPARANDO">En preparación</option>
-                </select>
-              </label>
-              {cash && (
-                <label>
-                  Pago
-                  <select
-                    className={field}
-                    value={d.method}
-                    onChange={(e) => update({ method: e.target.value, unclear: false })}
-                  >
-                    <option value="">Pendiente de cobro</option>
-                    {Object.entries(methods).map(([k, v]) => (
-                      <option key={k} value={k}>
-                        Ya pagó · {v}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-            </div>
-            {!cash ? (
-              <p className="text-sm text-amber-800">
-                El pedido quedará pendiente de cobro. Solo caja puede marcar un pago recibido.
-              </p>
-            ) : (
-              d.unclear && (
-                <p className="text-sm text-amber-800">
-                  No pude confirmar el medio de pago. Revisá el campo Pago.
-                </p>
-              )
-            )}
-            {invalid && <p className="text-sm text-amber-800">{invalid}</p>}
-          </div>
-        ) : (
+        {priced && (
           <div className="bg-slate-50 p-4 rounded-xl space-y-2 text-sm break-words">
             <div className="font-semibold text-base">
               {d.name || 'Sin nombre'} · {dest}
@@ -449,7 +279,8 @@ export function PedidoVoz({ data, local, close, refresh }) {
             <b className="text-xl">{amount}</b>
           </div>
         )}
-        {check && d.method && !done && (
+        {invalid && <p role="alert">{invalid}</p>}
+        {d.method && !done && (
           <label className="flex gap-3 rounded-xl bg-amber-50 p-3 text-sm font-semibold">
             <input
               type="checkbox"
@@ -481,36 +312,24 @@ export function PedidoVoz({ data, local, close, refresh }) {
               <button className={secondary} disabled={busy} onClick={close}>
                 {uncertain ? 'Cerrar y revisar' : 'Descartar'}
               </button>
-              {!check ? (
-                <button disabled={!!invalid} className={primary} onClick={() => setCheck(true)}>
-                  Revisar total
+              {!uncertain && (
+                <button disabled={busy} className={secondary} onClick={edit}>
+                  Editar
                 </button>
-              ) : (
-                <>
-                  {!uncertain && (
-                    <button
-                      disabled={busy}
-                      className={secondary}
-                      onClick={() => {
-                        setCheck(false)
-                        setReceived(false)
-                        setError('')
-                      }}
-                    >
-                      Editar
-                    </button>
-                  )}
-                  <button className={primary} disabled={busy || !!(d.method && !received)} onClick={submit}>
-                    {busy
-                      ? 'Enviando…'
-                      : uncertain
-                        ? 'Reintentar envío'
-                        : d.method
-                          ? 'Confirmar pedido y pago'
-                          : 'Confirmar pedido'}
-                  </button>
-                </>
               )}
+              <button
+                className={primary}
+                disabled={!!invalid || busy || !!(d.method && !received)}
+                onClick={submit}
+              >
+                {busy
+                  ? 'Enviando…'
+                  : uncertain
+                    ? 'Reintentar envío'
+                    : d.method
+                      ? 'Confirmar pedido y pago'
+                      : 'Confirmar pedido'}
+              </button>
             </>
           )}
         </div>
