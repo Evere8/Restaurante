@@ -1,4 +1,5 @@
 'use client'
+import { activePromo } from '@/lib/asistente.mjs'
 import {fotoCarta,localCafe} from '@/lib/fotosCarta.mjs'
 import {MenuVoz} from '@/components/ConsultaVoz'
 import {AtencionMesa,Redes} from '@/components/AtencionMesa'
@@ -23,7 +24,8 @@ export default function MenuPublicoPage() {
   const [config, setConfig] = useState(null)
   const [categories, setCategories] = useState([])
   const [products, setProducts] = useState([])
-  const [promotions, setPromotions] = useState([])
+  const [allPromotions, setPromotions] = useState([])
+  const promotions = allPromotions.filter(p => activePromo(p))
   const [selectedCategory, setSelectedCategory] = useState('all')
   const [cart, setCart] = useState([])
   const [loading, setLoading] = useState(true)
