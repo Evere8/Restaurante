@@ -132,11 +132,18 @@ export default function CobroPage() {
     const order = ordersACobrar.find((item) => item.id === paymentOrderId)
     if (!order) return
 
-    openPaymentDialog(order)
+    const requested = new URLSearchParams(window.location.search).get('metodoVoz')
+    if (requested !== null && (order.fecha_pago || order.metodo_pago)) {
+      setPaymentOrderId(null)
+      toast.error('Este pedido ya tiene un pago. Revisá la caja.')
+      return
+    }
+    openPaymentDialog(order, (requested === 'TRANSFERENCIA' || Object.hasOwn(methods,requested)) ? requested : '')
     setPaymentOrderId(null)
 
     const url = new URL(window.location.href)
     url.searchParams.delete('pedido')
+    url.searchParams.delete('metodoVoz')
     window.history.replaceState({}, '', `${url.pathname}${url.search}`)
   }, [paymentOrderId, paymentDialogOpen, ordersACobrar])
 
@@ -508,7 +515,7 @@ export default function CobroPage() {
     return()=>controller.abort()
   },[paymentDialogOpen,selectedOrder?.id,restaurant?.id])
 
-  const openPaymentDialog = (order) => {
+  const openPaymentDialog = (order, metodoVoz = '') => {
     setTableRequest(null)
     setRequestError('')
     setCheckingRequest(order.estado==='ENTREGADO')
@@ -518,7 +525,7 @@ export default function CobroPage() {
       customer_nombre: order.customers?.nombre || order.customer_nombre || '',
       customer_telefono: order.customers?.telefono || order.customer_telefono || '',
       acepta_promociones: false,
-      metodo_pago: order.metodo_pago || '',
+      metodo_pago: order.metodo_pago || metodoVoz,
       cupon_codigo: '',
       generar_factura: Boolean(order.metodo_pago && (order.customers?.ruc || order.factura_ruc) && (order.customers?.nombre || order.factura_nombre || order.customer_nombre)),
       generar_recibo: false,
@@ -1313,6 +1320,7 @@ export default function CobroPage() {
   return (
     <div className={embeddedMode ? 'min-h-screen bg-transparent' : 'flex min-h-screen bg-gray-50'}>
       {!embeddedMode && <Sidebar />}
+      {embeddedMode && !paymentDialogOpen && <p className="p-5 text-center">{historyLoading ? 'Consultando caja…' : 'Sin cobro abierto. Revisá si el pedido sigue disponible.'}</p>}
       <div className={embeddedMode ? 'hidden' : 'flex-1 overflow-auto'}>
       <div className="container mx-auto px-4 py-6">
         <div className="mb-6">
