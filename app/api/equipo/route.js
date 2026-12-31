@@ -1,3 +1,4 @@
+import { hear, maxVoiceBody } from '@/lib/asistenteServer.mjs'
 import { NextResponse } from 'next/server'
 import { createHash, randomBytes } from 'node:crypto'
 import { createClient } from '@supabase/supabase-js'
@@ -184,8 +185,9 @@ export async function POST(req) {
     const origin = req.headers.get('origin')
     check(!origin || new URL(origin).host === req.headers.get('host'), 'Origen no permitido.', 403)
     const txt = await req.text()
-    check(txt.length < 8192)
+    check(txt.length < maxVoiceBody)
     const b = JSON.parse(txt)
+    check(b?.action === 'listen' || txt.length < 8192)
     check(b && typeof b.action === 'string')
     const db = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY, {
       auth: { persistSession: false, autoRefreshToken: false },
@@ -218,6 +220,11 @@ export async function POST(req) {
     check(rest?.activo && !rest.en_mantenimiento, expired, 401)
     const local = user.restaurant_id
     await plazo(db, h)
+    if (b.action === 'listen') {
+      const answer = await hear(req, b, row.acceso)
+      await plazo(db, h)
+      return json(answer)
+    }
     if (b.action === 'key') return json({ key: (await llaves(db)).publica })
     if (b.action === 'subscribe') {
       const s = b.subscription
