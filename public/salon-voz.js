@@ -34,10 +34,17 @@ self.onmessage = async ({ data }) => {
     const result = await transcriber(data, {
       language: 'spanish',
       task: 'transcribe',
-      num_beams: 3,
-      max_new_tokens: 95,
+      num_beams: 4,
+      max_new_tokens: 140,
     })
-    const text = result.text?.trim()
+    const text = result.text
+      ?.trim()
+      .replace(/\[(?:música|ruido|silencio|inaudible)\]/gi, '')
+      .trim()
+    if (/^(gracias por ver el v[ií]deo|suscr[ií]bete|subt[ií]tulos (de|por)).*$/i.test(text || '')) {
+      self.postMessage({ error: 'empty' })
+      return
+    }
     self.postMessage(text && /[\p{L}\d]/u.test(text) ? { text } : { error: 'empty' })
   } catch {
     self.postMessage({ error: 'decode' })
