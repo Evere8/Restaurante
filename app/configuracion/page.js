@@ -1,5 +1,6 @@
 'use client'
 
+import AccesoPersonal from '@/components/AccesoPersonal'
 import { useEffect, useState } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
 import { useCurrency } from '@/contexts/CurrencyContext'
@@ -705,6 +706,7 @@ export default function ConfiguracionPage() {
           </TabsContent>
 
           <TabsContent value="users">
+            {currentRestaurant && ["ADMIN","DESARROLLADOR"].includes(user?.rol) && user?.permisos?.configuracion!==false && <AccesoPersonal local={currentRestaurant.id} />}
             <Card>
               <CardHeader>
                 <div className="flex items-center justify-between">

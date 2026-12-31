@@ -1,3 +1,4 @@
+import {administrar} from '@/lib/equipoServer.mjs'
 import { NextResponse } from 'next/server'
 import { createHash, randomBytes } from 'node:crypto'
 import { createClient } from '@supabase/supabase-js'
@@ -195,6 +196,7 @@ const attempts = new Map()
 function limit(req, action) {
   const quota = {
     login: 25,
+    teamCreate: 20,
     order: 100,
     call: 80,
     bill: 80,
@@ -499,6 +501,7 @@ async function voiceInvoices(db, b) {
 
 async function team(db, b, session) {
   const u = await staff(db, session, b)
+  if (["teamList","teamCreate","teamDelete","teamShift"].includes(b.action)) return json(await administrar(db,b,u,read))
   const { action, local } = b
   const rights = voiceRights(u)
   if (action === 'voiceMenu') {

@@ -112,7 +112,7 @@ export default function PedidosPage() {
       loadPromotions() // Cargar promociones
 
       // Auto-refresh cada 15 segundos para detectar nuevos pedidos
-      const interval = setInterval(loadOrders, 15000)
+      const interval = setInterval(() => { if (!document.hidden) loadOrders() }, 5000)
       return () => clearInterval(interval)
     }
   }, [user, restaurant])

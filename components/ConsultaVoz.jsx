@@ -11,7 +11,7 @@ import { useCurrency } from '@/contexts/CurrencyContext'
 
 import { iniciarCaptura, prepararMuestras } from '@/lib/capturaVoz.mjs'
 
-function InputVoz({ mic, admin = false, rights, query, onResult, onClear, date, setDate }) {
+function InputVoz({ equipo, mic, admin = false, rights, query, onResult, onClear, date, setDate }) {
   const [input, setInput] = useState(''),
     [stage, setStage] = useState(''),
     [error, setError] = useState(''),
@@ -24,11 +24,13 @@ function InputVoz({ mic, admin = false, rights, query, onResult, onClear, date, 
     worker = useRef(null),
     timer = useRef(null),
     sequence = useRef(0)
-  const hints = admin
-    ? rights.report
-      ? ['Ventas de ayer', 'Productos de hoy', 'Pagos de esta semana', 'Compará hoy con ayer']
-      : []
-    : ['Más vendidos', 'Más económicos', 'Promociones']
+  const hints = equipo
+    ? []
+    : admin
+      ? rights.report
+        ? ['Ventas de ayer', 'Productos de hoy', 'Pagos de esta semana', 'Compará hoy con ayer']
+        : []
+      : ['Más vendidos', 'Más económicos', 'Promociones']
   const busy = !!stage,
     listening = stage === 'fast' || stage === 'local'
   function dispose() {
@@ -226,7 +228,7 @@ function InputVoz({ mic, admin = false, rights, query, onResult, onClear, date, 
         <div className="flex flex-1 min-w-0 bg-gray-50 border rounded-xl overflow-hidden">
           <input
             className="min-w-0 bg-transparent px-3 py-2 flex-1 text-base text-gray-900"
-            aria-label={admin ? 'Consulta de reportes' : 'Consulta de la carta'}
+            aria-label={equipo ? 'Cambiar estado' : admin ? 'Consulta de reportes' : 'Consulta de la carta'}
             value={input}
             maxLength={admin ? 360 : 180}
             placeholder={
@@ -238,7 +240,9 @@ function InputVoz({ mic, admin = false, rights, query, onResult, onClear, date, 
                     : rights.order
                       ? 'Pedido con un café para Ana'
                       : 'Factura de Ana'
-                  : 'Preguntá por un plato'
+                  : equipo
+                    ? 'Listo el pedido de José, mesa dos'
+                    : 'Preguntá por un plato'
             }
             disabled={busy}
             onChange={(e) => setInput(e.target.value)}
@@ -508,7 +512,7 @@ function bounds() {
     h: Math.max(1, (v?.height || window.innerHeight) - 76),
   }
 }
-export function ReporteVoz({ local, refresh }) {
+export function ReporteVoz({ local, refresh, equipo }) {
   const { user } = useAuth()
   const rights = voiceRights(user)
   const [pos, position] = useState(null)
@@ -568,7 +572,7 @@ export function ReporteVoz({ local, refresh }) {
     toggle(false)
     requestAnimationFrame(() => floating.current?.focus({ preventScroll: true }))
   }
-  if (!pos || (!rights.order && !rights.report && !rights.cash)) return null
+  if (!pos || (!equipo && !rights.order && !rights.report && !rights.cash)) return null
   return createPortal(
     open ? (
       <div
@@ -577,7 +581,7 @@ export function ReporteVoz({ local, refresh }) {
           if (e.target === e.currentTarget) dismiss()
         }}
       >
-        <VoicePanel local={local} refresh={refresh} mic={mic} dismiss={dismiss} />
+        <VoicePanel equipo={equipo} local={local} refresh={refresh} mic={mic} dismiss={dismiss} />
       </div>
     ) : (
       <button
@@ -621,7 +625,7 @@ export function ReporteVoz({ local, refresh }) {
   )
 }
 
-function VoicePanel({ local, refresh, mic, dismiss }) {
+function VoicePanel({ equipo, local, refresh, mic, dismiss }) {
   const { user } = useAuth()
   const rights = voiceRights(user)
   const { formatCurrency } = useCurrency()
@@ -658,7 +662,7 @@ function VoicePanel({ local, refresh, mic, dismiss }) {
     }
     setData(data)
   }
-  if (!rights.order && !rights.report && !rights.cash) return null
+  if (!equipo && !rights.order && !rights.report && !rights.cash) return null
   const close = () => setData(null)
   const fmt = formatCurrency
   return (
@@ -675,9 +679,11 @@ function VoicePanel({ local, refresh, mic, dismiss }) {
         <div>
           <h2 className="font-semibold text-lg">Asistente de voz</h2>
           <span className="text-xs text-slate-500">
-            {[rights.report && 'Reportes', rights.cash && 'Facturas', rights.order && 'Pedidos']
-              .filter(Boolean)
-              .join(' · ')}
+            {equipo
+              ? 'Decí “Empecé”, “Ya terminé” o “Entregado” con el nombre y la mesa.'
+              : [rights.report && 'Reportes', rights.cash && 'Facturas', rights.order && 'Pedidos']
+                  .filter(Boolean)
+                  .join(' · ')}
           </span>
         </div>
         <button
@@ -690,15 +696,52 @@ function VoicePanel({ local, refresh, mic, dismiss }) {
         </button>
       </div>
       <InputVoz
-        admin
+        admin={!equipo}
+        equipo={!!equipo}
         rights={rights}
         mic={mic}
         date={date}
         setDate={setDate}
-        query={query}
-        onResult={receive}
+        query={equipo || query}
+        onResult={
+          equipo
+            ? (r) => {
+                if (r.choices) setData(r)
+                else dismiss()
+              }
+            : receive
+        }
         onClear={() => setData(null)}
       />
+      {equipo && data?.choices && (
+        <div className="pt-2 text-sm">
+          <p className="font-semibold">
+            {data.choices.length
+              ? 'Elegí cuál marcar como ' + data.destino.toLowerCase()
+              : 'No hay pedidos pendientes que coincidan.'}
+          </p>
+          {data.choices.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              disabled={data.busy}
+              className="border rounded-lg mt-2 p-3 block text-left w-full"
+              onClick={async () => {
+                setData({ ...data, busy: true })
+                try {
+                  await equipo(null, p, data.destino)
+                  dismiss()
+                } catch (e) {
+                  setData({ error: e.message, choices: [] })
+                }
+              }}
+            >
+              {p.nombre} · {p.mesa ? 'Mesa ' + p.mesa : p.tipo} · {p.items.join(', ')} · #{p.id.slice(0, 6)}
+            </button>
+          ))}
+          {data.error && <p role="alert">{data.error}</p>}
+        </div>
+      )}
       {data?.kind === 'order' && (
         <PedidoVoz key={data.key} local={local} data={data} close={close} refresh={refresh} />
       )}

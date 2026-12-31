@@ -1,4 +1,5 @@
 'use client'
+import {fotoCarta,localCafe} from '@/lib/fotosCarta.mjs'
 import {MenuVoz} from '@/components/ConsultaVoz'
 import {AtencionMesa,Redes} from '@/components/AtencionMesa'
 import {salon,uuid} from '@/lib/salon.mjs'
@@ -249,6 +250,8 @@ export default function MenuPublicoPage() {
         const subcategory = p.subcategory_id ? subCategories.find(sc => sc.id === p.subcategory_id) : null
         return {
           ...p,
+          ilustrativa: !p.img_url?.trim() && activeRest.id===localCafe,
+          img_url: p.img_url?.trim() || fotoCarta(activeRest.id,p.nombre),
           menu_categories: category,
           subcategory,
           mainCategory: category
@@ -1069,7 +1072,7 @@ export default function MenuPublicoPage() {
                 onClick={() => openProductModal(product)}
               >
                 {product.img_url ? (
-                  <img src={product.img_url} alt={product.nombre} className="w-full aspect-square object-contain bg-white" />
+                  <img src={product.img_url} alt={product.nombre} loading="lazy" decoding="async" width={400} height={400} className={'w-full h-auto aspect-square bg-white '+(product.ilustrativa?'object-cover':'object-contain')} />
                 ) : (
                   <div className="w-full aspect-square bg-gray-100 flex items-center justify-center">
                     <span className="text-2xl">🍽️</span>
@@ -1154,7 +1157,7 @@ export default function MenuPublicoPage() {
                 >
                   <div className="relative">
                     {product.img_url ? (
-                      <img src={product.img_url} alt={product.nombre} className="w-full aspect-square object-contain bg-white" />
+                      <img src={product.img_url} alt={product.nombre} loading="lazy" decoding="async" width={400} height={400} className={'w-full h-auto aspect-square bg-white '+(product.ilustrativa?'object-cover':'object-contain')} />
                     ) : (
                       <div className="w-full aspect-square bg-gray-50 flex items-center justify-center">
                         <span className="text-2xl">🍽️</span>
@@ -1205,6 +1208,7 @@ export default function MenuPublicoPage() {
         )}
       </div>
 
+      {restaurant?.id===localCafe&&<footer className="text-center px-5 py-4 pb-28 text-xs text-slate-600">Algunas imágenes son ilustrativas. <a href="/fotos.html" className="underline" target="_blank" rel="noopener noreferrer">Fotos y créditos</a></footer>}
       {/* Barra del carrito fija */}
       {cart.length > 0 && (
         <div className="fixed bottom-0 left-0 right-0 p-3 bg-white border-t shadow-lg">
@@ -1239,6 +1243,7 @@ export default function MenuPublicoPage() {
                     className="w-full h-56 object-contain bg-gray-50 rounded-lg -mt-6 -mx-6 mb-4"
                     style={{ width: 'calc(100% + 48px)', maxWidth: 'none' }}
                   />
+                  {selectedProduct.ilustrativa&&<a className="absolute bottom-2 right-1 rounded-md text-[11px] px-2 py-1 bg-black/65 text-white" href="/fotos.html" target="_blank" rel="noopener noreferrer">Imagen ilustrativa</a>}
                   {/* Badge de promoción en el modal */}
                   {(selectedProduct.productPromo || selectedProduct.promoData) && (
                     <div className="absolute top-2 left-2 bg-red-500 text-white text-sm font-bold px-3 py-1 rounded-full shadow-lg">
