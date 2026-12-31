@@ -163,3 +163,129 @@ test('Transcripciones en castellano y tolerancia a errores menores', () => {
   assert.equal(menuQuery('¿Cuáles son los pratos más económicos?', products).list[0].nombre, 'Chipa guazú')
   assert.equal(menuQuery('Cuánto cuesta el lomitto', products).list[0].nombre, 'Lomito')
 })
+
+import { iniciarCaptura, prepararMuestras } from '../lib/capturaVoz.mjs'
+test('Un descuento interno no es una compra y los extras no encabezan las recomendaciones', () => {
+  const items = [
+    { id: 'x', nombre: 'Descuento corporativo', precio_base: -5000 },
+    { id: 'y', nombre: 'Extra hielo', precio_base: 1000 },
+    { id: 'z', nombre: 'Leche', precio_base: 700, subcategory: { nombre: 'Agregados' } },
+    { id: 'a', nombre: 'Agua mineral', precio_base: 5000 },
+  ]
+  assert.deepEqual(
+    menuQuery('Más económicos', items).list.map((o) => o.id),
+    ['a'],
+  )
+  assert.deepEqual(
+    menuQuery('Más vendidos', items, ['x', 'y', 'z', 'a']).list.map((o) => o.id),
+    ['a'],
+  )
+  assert.deepEqual(
+    menuQuery('Extra hielo', items).list.map((o) => o.id),
+    ['y'],
+  )
+  assert.throws(() => priceCart([{ items: [{ id: 'x', cantidad: 1 }], total: -5000 }], items, []))
+})
+test('Distinguir ventas de productos y reconocer el punto final del dictado', () => {
+  assert.equal(parseReport('Mostrame cuánto se ha vendido ayer.', today).type, 'ventas')
+  assert.equal(parseReport('Lo más pedido de la semana.', today).type, 'productos')
+  assert.equal(parseReport('Ventas de mayo.', today).start, '2026-05-01')
+  assert.equal(parseReport('Ventas del doce de mayo.', today).start, '2026-05-12')
+})
+test('Se procesa el canal que sí tiene voz, aunque el primero esté mudo', () => {
+  const silent = new Float32Array(16000),
+    right = new Float32Array(16000).fill(0.015)
+  assert.ok(prepararMuestras([silent, right])[0] > 0.2)
+  assert.ok(right[0] < 0.02)
+  assert.throws(() => prepararMuestras([silent]), /silencio/)
+  assert.throws(() => prepararMuestras([new Float32Array(16000 * 31)]), /30 segundos/)
+})
+test('La copia de voz sobrevive a los errores del dictado, se cancela sin envío y nunca se consulta dos veces', async (t) => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved)
+    else delete globalThis.navigator
+    delete globalThis.window
+    delete globalThis.MediaRecorder
+  })
+  let stopCount = 0,
+    active
+  class Recorder {
+    constructor(stream) {
+      this.stream = stream
+      this.mimeType = 'audio/webm'
+    }
+    start() {
+      this.state = 'recording'
+    }
+    stop() {
+      this.state = 'inactive'
+      queueMicrotask(() => {
+        this.ondataavailable?.({ data: new Blob(['nota de prueba']) })
+        this.onstop?.()
+      })
+    }
+  }
+  class Dictado {
+    constructor() {
+      active = this
+    }
+    start() {}
+    abort() {}
+    stop() {
+      this.onend?.()
+    }
+  }
+  globalThis.MediaRecorder = Recorder
+  globalThis.window = { isSecureContext: true, MediaRecorder: Recorder, SpeechRecognition: Dictado }
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: async () => {
+          const track = {
+            stop() {
+              stopCount++
+            },
+          }
+          return { getAudioTracks: () => [track], getTracks: () => [track] }
+        },
+      },
+    },
+  })
+  const later = () => new Promise((r) => setTimeout(r, 1))
+  for (const mode of [
+    'network',
+    'language-not-supported',
+    'audio-capture',
+    'aborted',
+    'no-speech',
+    'end',
+    'final',
+    'cancel',
+  ]) {
+    const events = []
+    const c = iniciarCaptura({
+      onReady: () => {},
+      onLevel: () => {},
+      onText: (t) => events.push(t),
+      onAudio: (f) => events.push(f.size),
+      onError: (e) => events.push(e),
+    })
+    await later()
+    if (mode === 'cancel') c.cancel()
+    else if (mode === 'end') active.onend()
+    else if (mode === 'final') {
+      const row = [{ transcript: 'Ventas de hoy' }]
+      row.isFinal = true
+      active.onresult({ results: [row] })
+    } else active.onerror({ error: mode })
+    active.onend?.()
+    c.send()
+    c.send()
+    await later()
+    assert.deepEqual(events, mode === 'cancel' ? [] : mode === 'final' ? ['Ventas de hoy'] : [14], mode)
+    c.cancel()
+  }
+  assert.equal(stopCount, 8)
+})
