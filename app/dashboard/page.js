@@ -1,7 +1,7 @@
 'use client'
 import {ReporteVoz} from '@/components/ConsultaVoz'
 import {interval,localDay,move} from '@/lib/voz.mjs'
-import {canReport} from '@/lib/salon.mjs'
+
 
 import { useEffect, useState } from 'react'
 import { useAuth } from '@/contexts/AuthContext'
@@ -237,7 +237,7 @@ export default function DashboardPage() {
           <p className="text-gray-600">Resumen general del restaurante</p>
         </div>
 
-        {restaurant?.id && canReport(user) && <ReporteVoz local={restaurant.id}/>}
+        {restaurant?.id && <ReporteVoz local={restaurant.id}/>}
 
         {/* KPIs */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4 mb-6">
